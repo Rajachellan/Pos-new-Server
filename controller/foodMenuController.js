@@ -91,6 +91,8 @@ async function getMenuFun(req, res) {
     const now = Date.now();
     const cached = menuCache.get(orgKey);
     if (cached && now - cached.timestamp < CACHE_TTL_MS) {
+      res.setHeader('X-Cache', 'HIT');
+      res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
       return res.status(200).json({
         success: true,
         message: 'Data Fetched (cached)',
@@ -108,6 +110,8 @@ async function getMenuFun(req, res) {
 
     menuCache.set(orgKey, { timestamp: now, data: getData });
 
+    res.setHeader('X-Cache', 'MISS');
+    res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
     return res.status(200).json({
       success: true,
       message: 'Data Fetched',
@@ -236,6 +240,8 @@ async function getCategoriesFun(req, res) {
     const now = Date.now();
     const cached = categoryCache.get(orgKey);
     if (cached && now - cached.timestamp < CACHE_TTL_MS) {
+      res.setHeader('X-Cache', 'HIT');
+      res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
       return res.status(200).json({
         success: true,
         message: 'Categories fetched successfully (cached)',
@@ -245,24 +251,26 @@ async function getCategoriesFun(req, res) {
 
     const filter = orgId ? { organization: orgId } : {};
 
-    // Fetch explicitly created categories
-    const explicitCategories = await categoryModel.find(filter).lean().sort({ name: 1 });
-
-    // Also fetch distinct categories from menu items to include existing ones
-    const itemCategories = await menuModel.distinct('category', filter);
+    // Fetch explicitly created categories and distinct categories concurrently in parallel
+    const [explicitCategories, itemCategories] = await Promise.all([
+      categoryModel.find(filter).lean().sort({ name: 1 }),
+      menuModel.distinct('category', filter),
+    ]);
 
     const categoryMap = new Map();
     explicitCategories.forEach((c) => {
-      const upper = c.name.toUpperCase().trim();
-      categoryMap.set(upper, {
-        _id: c._id,
-        name: upper,
-        description: c.description || '',
-      });
+      const upper = (c.name || '').toUpperCase().trim();
+      if (upper) {
+        categoryMap.set(upper, {
+          _id: c._id,
+          name: upper,
+          description: c.description || '',
+        });
+      }
     });
 
     itemCategories.forEach((catStr) => {
-      if (catStr && catStr.trim()) {
+      if (catStr && typeof catStr === 'string' && catStr.trim()) {
         const upper = catStr.toUpperCase().trim();
         if (!categoryMap.has(upper)) {
           categoryMap.set(upper, {
@@ -277,6 +285,8 @@ async function getCategoriesFun(req, res) {
     const result = Array.from(categoryMap.values()).sort((a, b) => a.name.localeCompare(b.name));
     categoryCache.set(orgKey, { timestamp: now, data: result });
 
+    res.setHeader('X-Cache', 'MISS');
+    res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
     return res.status(200).json({
       success: true,
       message: 'Categories fetched successfully',
@@ -489,4 +499,5 @@ module.exports = {
   addCategoryFun,
   deleteCategoryFun,
   updateCategoryFun,
+  invalidateMenuCache,
 };

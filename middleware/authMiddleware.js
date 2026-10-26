@@ -6,7 +6,26 @@ const User = require('../model/userSchema');
 const Role = require('../model/roleSchema');
 const Organization = require('../model/organizationSchema');
 
+// High-Speed In-Memory Cache for Authenticated User Context
+const userContextCache = new Map();
+const USER_CACHE_TTL_MS = 60 * 1000; // 60 seconds TTL
+
+function invalidateUserContextCache(userId) {
+  if (userId) {
+    userContextCache.delete(String(userId));
+  } else {
+    userContextCache.clear();
+  }
+}
+
 async function populateUserContext(decoded) {
+  const cacheKey = String(decoded.userId);
+  const now = Date.now();
+  const cached = userContextCache.get(cacheKey);
+  if (cached && (now - cached.timestamp < USER_CACHE_TTL_MS)) {
+    return cached.data;
+  }
+
   const user = await User.findById(decoded.userId)
     .populate({
       path: 'role',
@@ -97,7 +116,7 @@ async function populateUserContext(decoded) {
     ? 'Manager'
     : 'Staff';
 
-  return {
+  const userContext = {
     id: user._id.toString(),
     userId: user._id.toString(),
     name: user.name,
@@ -119,6 +138,9 @@ async function populateUserContext(decoded) {
     userDoc: user,
     organizationDoc: organization,
   };
+
+  userContextCache.set(cacheKey, { timestamp: now, data: userContext });
+  return userContext;
 }
 
 async function authMiddleware(req, res, next) {
@@ -193,3 +215,4 @@ async function optionalAuth(req, res, next) {
 
 module.exports = authMiddleware;
 module.exports.optionalAuth = optionalAuth;
+module.exports.invalidateUserContextCache = invalidateUserContextCache;

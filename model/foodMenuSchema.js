@@ -55,6 +55,8 @@ const schema = new mongoose.Schema(
 
 schema.index({ organization: 1, category: 1 });
 schema.index({ organization: 1, name: 1 });
+schema.index({ organization: 1, category: 1, name: 1 });
+schema.index({ organization: 1, isAvailable: 1 });
 
 const model = mongoose.model('MenuLists', schema);
 
