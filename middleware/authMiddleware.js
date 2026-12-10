@@ -184,7 +184,14 @@ async function authMiddleware(req, res, next) {
         code: 'FORBIDDEN',
       });
     }
-    if (err.name === 'JsonWebTokenError' || err.name === 'TokenExpiredError') {
+    if (err.name === 'TokenExpiredError') {
+      return res.status(401).json({
+        success: false,
+        message: 'Session expired. Please sign in again.',
+        code: 'TOKEN_EXPIRED',
+      });
+    }
+    if (err.name === 'JsonWebTokenError') {
       return res.status(401).json({
         success: false,
         message: 'Invalid or Expired Token',
