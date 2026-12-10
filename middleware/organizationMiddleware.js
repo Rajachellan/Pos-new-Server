@@ -1,5 +1,8 @@
+const mongoose = require('mongoose');
 const Branch = require('../model/branchSchema');
-const Organization = require('../model/organizationSchema');
+const { appCache } = require('../utils/cache');
+
+const BRANCH_LOOKUP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 async function organizationMiddleware(req, res, next) {
   if (!req.user) {
@@ -49,12 +52,20 @@ async function organizationMiddleware(req, res, next) {
   const rawBranchId = req.body?.branch || req.body?.branchId || req.params?.branchId || req.query?.branchId;
   if (rawBranchId) {
     // If it's not a valid ObjectId (or if it's undefined), don't treat it as a branch lookup failure
-    if (!require('mongoose').Types.ObjectId.isValid(rawBranchId)) {
+    if (!mongoose.Types.ObjectId.isValid(rawBranchId)) {
       return next();
     }
 
     try {
-      const branchDoc = await Branch.findById(rawBranchId);
+      const cacheKey = `branch_doc:${String(rawBranchId)}`;
+      let branchDoc = appCache.get(cacheKey);
+      if (branchDoc === undefined) {
+        branchDoc = await Branch.findById(rawBranchId).select('_id organization').lean();
+        if (branchDoc) {
+          appCache.set(cacheKey, branchDoc, BRANCH_LOOKUP_TTL_MS);
+        }
+      }
+
       if (!branchDoc || branchDoc.organization.toString() !== organizationId.toString()) {
         return res.status(404).json({
           success: false,

@@ -1,6 +1,19 @@
+const mongoose = require('mongoose');
 const tableModel = require('../model/tableModel');
 const areaModel = require('../model/areaSchema');
+const branchModel = require('../model/branchSchema');
+const cartModel = require('../model/cartSchema');
 const { logAudit } = require('../utils/auditLogger');
+const { appCache } = require('../utils/cache');
+
+const TABLE_CACHE_TTL_MS = 15 * 1000; // 15s micro-cache (invalidated immediately on table/order mutations)
+const STALE_SWEEP_INTERVAL_MS = 5 * 60 * 1000; // Run stale-order cleanup at most once every 5 minutes
+let lastStaleSweepAt = 0;
+
+function invalidateTableCache(orgId) {
+  appCache.invalidatePrefix(orgId ? `tables:${String(orgId)}` : 'tables:');
+  appCache.invalidatePrefix('tables:ALL');
+}
 
 // Helper to sort tables naturally by table number (e.g. T1, T2, T3 ... T9, T10, T11, T12)
 function sortTablesNaturally(tables) {
@@ -75,6 +88,7 @@ async function addTableFun(req, res) {
     });
 
     await newTable.save();
+    invalidateTableCache(orgId);
 
     await logAudit({
       req,
@@ -97,19 +111,18 @@ async function addTableFun(req, res) {
   }
 }
 
-const cartModel = require('../model/cartSchema');
+// Background non-blocking stale-order sweep (throttled to once every 5 minutes)
+function triggerStaleOrderSweepInBackground(tableIds) {
+  const now = Date.now();
+  if (now - lastStaleSweepAt < STALE_SWEEP_INTERVAL_MS || !tableIds.length) {
+    return;
+  }
+  lastStaleSweepAt = now;
+  const twelveHoursAgo = new Date(now - 12 * 60 * 60 * 1000);
+  const twoHoursAgo = new Date(now - 2 * 60 * 60 * 1000);
 
-// Helper to auto-reconcile table availabilityStatus with active carts
-async function reconcileTableStatuses(tables) {
-  if (!tables || tables.length === 0) return tables;
-  try {
-    const tableIds = tables.map((t) => t._id);
-
-    // Stale orders cutoff: orders older than 12 hours or served orders older than 2 hours should be auto-completed
-    const twelveHoursAgo = new Date(Date.now() - 12 * 60 * 60 * 1000);
-    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
-
-    await cartModel.updateMany(
+  cartModel
+    .updateMany(
       {
         tableId: { $in: tableIds },
         status: { $in: ['PENDING', 'ORDERED', 'PREPARING', 'READY'] },
@@ -126,22 +139,36 @@ async function reconcileTableStatuses(tables) {
           paymentMethod: 'CASH',
         },
       }
-    );
+    )
+    .catch((err) => console.error('Background stale sweep error:', err.message));
+}
+
+// Helper to auto-reconcile table availabilityStatus with active carts (fast, non-blocking writes)
+async function reconcileTableStatuses(tables) {
+  if (!tables || tables.length === 0) return tables;
+  try {
+    const tableIds = tables.map((t) => t._id);
+    const twelveHoursAgo = new Date(Date.now() - 12 * 60 * 60 * 1000);
+
+    // Run stale cleanup asynchronously every 5 min instead of blocking every GET
+    triggerStaleOrderSweepInBackground(tableIds);
 
     // Only PLACED orders that are active and not stale indicate real occupancy.
-    // Note: 'PENDING' carts (draft items before clicking "Send KOT" / "Take Order") do NOT occupy a table!
     const activeCarts = await cartModel.find({
       tableId: { $in: tableIds },
       status: { $in: ['ORDERED', 'PREPARING', 'READY'] },
       'items.0': { $exists: true },
       createdAt: { $gte: twelveHoursAgo },
-    }).select('tableId status items kitchenStatus orderNumber subtotal gstAmount totalAmount createdAt').lean();
+    })
+      .select('tableId status items kitchenStatus orderNumber subtotal gstAmount totalAmount createdAt')
+      .lean();
 
     const activeCartMap = new Map();
     for (const c of activeCarts) {
-      if (Array.isArray(c.items) && c.items.length > 0) {
-        if (!activeCartMap.has(c.tableId.toString())) {
-          activeCartMap.set(c.tableId.toString(), c);
+      if (Array.isArray(c.items) && c.items.length > 0 && c.tableId) {
+        const tKey = c.tableId.toString();
+        if (!activeCartMap.has(tKey)) {
+          activeCartMap.set(tKey, c);
         }
       }
     }
@@ -168,7 +195,7 @@ async function reconcileTableStatuses(tables) {
         const gstAmount = activeCart.gstAmount || 0;
         const totalAmount = activeCart.totalAmount || (subtotal + gstAmount);
 
-        const orderSummary = {
+        table.activeOrder = {
           _id: activeCart._id,
           orderNumber: orderNum,
           itemsCount: totalItemsCount,
@@ -183,21 +210,16 @@ async function reconcileTableStatuses(tables) {
           status: activeCart.status,
           createdAt: activeCart.createdAt,
         };
-
-        if (table._doc) {
-          table._doc.activeOrder = orderSummary;
-        }
-        table.activeOrder = orderSummary;
       } else {
-        if (table._doc) {
-          table._doc.activeOrder = null;
-        }
         table.activeOrder = null;
       }
     }
 
+    // Sync drifted statuses in background without delaying HTTP response
     if (bulkOps.length > 0) {
-      await tableModel.bulkWrite(bulkOps);
+      tableModel.bulkWrite(bulkOps).catch((err) => {
+        console.error('Background table status sync error:', err.message);
+      });
     }
   } catch (err) {
     console.error('Error reconciling table statuses:', err.message);
@@ -224,8 +246,16 @@ async function getAllTables(req, res) {
   }
 
   try {
-    const mongoose = require('mongoose');
-    const branchModel = require('../model/branchSchema');
+    const cacheKey = `tables:${orgId ? String(orgId) : 'ALL'}:all:${targetBranch ? String(targetBranch) : 'ALL'}`;
+    const cached = appCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return res.status(200).json({
+        success: true,
+        message: 'Data Fetched',
+        data: cached,
+      });
+    }
 
     let filter = orgId ? { organization: orgId } : {};
 
@@ -234,7 +264,7 @@ async function getAllTables(req, res) {
         const foundBranch = await branchModel.findOne({
           organization: orgId,
           $or: [{ branchName: targetBranch }, { branchCode: targetBranch }],
-        });
+        }).select('_id').lean();
         if (foundBranch) {
           targetBranch = foundBranch._id;
         } else {
@@ -249,7 +279,7 @@ async function getAllTables(req, res) {
       const areas = await areaModel.find({
         ...(orgId ? { organization: orgId } : {}),
         branchName: targetBranch,
-      }).select('_id');
+      }).select('_id').lean();
       const areaIds = areas.map((a) => a._id);
 
       filter.$or = [
@@ -266,11 +296,14 @@ async function getAllTables(req, res) {
           path: 'branchName',
           select: 'branchName branchCode',
         },
-      });
+      })
+      .lean();
 
     await reconcileTableStatuses(getData);
     const sortedData = sortTablesNaturally(getData);
 
+    appCache.set(cacheKey, sortedData, TABLE_CACHE_TTL_MS);
+    res.setHeader('X-Cache', 'MISS');
     return res.status(200).json({
       success: true,
       message: 'Data Fetched',
@@ -303,7 +336,8 @@ async function getTableByArea(req, res) {
           path: 'branchName',
           select: 'branchName branchCode',
         },
-      });
+      })
+      .lean();
 
     await reconcileTableStatuses(getData);
     const sortedData = sortTablesNaturally(getData);
@@ -340,8 +374,16 @@ async function getTableByBranch(req, res) {
   }
 
   try {
-    const mongoose = require('mongoose');
-    const branchModel = require('../model/branchSchema');
+    const cacheKey = `tables:${orgId ? String(orgId) : 'ALL'}:branch:${branchId ? String(branchId) : 'ALL'}`;
+    const cached = appCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return res.status(200).json({
+        success: true,
+        message: 'Tables fetched by branch',
+        data: cached,
+      });
+    }
 
     let filter = orgId ? { organization: orgId } : {};
 
@@ -350,7 +392,7 @@ async function getTableByBranch(req, res) {
         const foundBranch = await branchModel.findOne({
           organization: orgId,
           $or: [{ branchName: branchId }, { branchCode: branchId }],
-        });
+        }).select('_id').lean();
         if (foundBranch) {
           branchId = foundBranch._id;
         } else {
@@ -365,7 +407,7 @@ async function getTableByBranch(req, res) {
       const areas = await areaModel.find({
         ...(orgId ? { organization: orgId } : {}),
         branchName: branchId,
-      }).select('_id');
+      }).select('_id').lean();
 
       const areaIds = areas.map((a) => a._id);
 
@@ -375,18 +417,22 @@ async function getTableByBranch(req, res) {
       ];
     }
 
-    const tables = await tableModel.find(filter).populate({
-      path: 'areaName',
-      select: 'areaName branchName areaCode',
-      populate: {
-        path: 'branchName',
-        select: 'branchName branchCode',
-      },
-    });
+    const tables = await tableModel.find(filter)
+      .populate({
+        path: 'areaName',
+        select: 'areaName branchName areaCode',
+        populate: {
+          path: 'branchName',
+          select: 'branchName branchCode',
+        },
+      })
+      .lean();
 
     await reconcileTableStatuses(tables);
     const sortedTables = sortTablesNaturally(tables);
 
+    appCache.set(cacheKey, sortedTables, TABLE_CACHE_TTL_MS);
+    res.setHeader('X-Cache', 'MISS');
     return res.status(200).json({
       success: true,
       message: 'Tables fetched by branch',
@@ -439,6 +485,7 @@ async function updateTable(req, res) {
     }
 
     await table.save();
+    invalidateTableCache(orgId);
 
     await logAudit({
       req,
@@ -488,6 +535,7 @@ async function deleteTable(req, res) {
     }
 
     await tableModel.findByIdAndDelete(id);
+    invalidateTableCache(orgId);
 
     await logAudit({
       req,

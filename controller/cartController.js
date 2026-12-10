@@ -3,6 +3,16 @@ const menuModel = require("../model/foodMenuSchema");
 const tableModel = require("../model/tableModel");
 const branchModel = require("../model/branchSchema");
 const { emitToBranch } = require("../utils/socket");
+const { appCache } = require("../utils/cache");
+
+function invalidateOrderRelatedCaches(orgId) {
+  appCache.invalidatePrefix(orgId ? `tables:${String(orgId)}` : "tables:");
+  appCache.invalidatePrefix("tables:ALL");
+  appCache.invalidatePrefix(orgId ? `kitchen:${String(orgId)}` : "kitchen:");
+  appCache.invalidatePrefix("kitchen:ALL");
+  appCache.invalidatePrefix(orgId ? `stats:${String(orgId)}` : "stats:");
+  appCache.invalidatePrefix("stats:ALL");
+}
 
 function recalculateCart(cart) {
   const subtotal = cart.items.reduce(
@@ -41,21 +51,26 @@ async function addToCart(req, res) {
       });
     }
 
-    let menu = null;
-    if (!isManual) {
-      menu = await menuModel.findById(menuId);
-      if (!menu) {
-        return res.status(404).json({
-          success: false,
-          message: "Menu item not found",
-        });
-      }
+    // Fetch menu item, table, and existing cart in parallel (1 DB roundtrip instead of 3!)
+    const [menu, table, existingCart] = await Promise.all([
+      !isManual ? menuModel.findById(menuId).select("_id name price").lean() : Promise.resolve(null),
+      tableModel.findById(tableId).select("_id organization branch areaName").populate({
+        path: "areaName",
+        select: "branchName",
+      }).lean(),
+      cartModel.findOne({
+        tableId,
+        status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
+      }).sort({ createdAt: -1 }),
+    ]);
+
+    if (!isManual && !menu) {
+      return res.status(404).json({
+        success: false,
+        message: "Menu item not found",
+      });
     }
 
-    const table = await tableModel.findById(tableId).populate({
-      path: "areaName",
-      select: "branchName",
-    });
     const orgId = req.user?.organizationId || table?.organization;
     const branchId =
       table?.branch ||
@@ -65,10 +80,7 @@ async function addToCart(req, res) {
       req.user?.branch ||
       null;
 
-    let cart = await cartModel.findOne({
-      tableId,
-      status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
-    }).sort({ createdAt: -1 });
+    let cart = existingCart;
 
     if (!cart) {
       cart = new cartModel({
@@ -128,6 +140,7 @@ async function addToCart(req, res) {
 
     recalculateCart(cart);
     await cart.save();
+    invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
 
     return res.status(200).json({
       success: true,
@@ -146,26 +159,28 @@ async function getCart(req, res) {
   const { tableId } = req.params;
 
   try {
-    let cart = await cartModel
+    const cart = await cartModel
       .findOne({
         tableId,
         status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
       })
       .sort({ createdAt: -1 })
-      .populate("tableId")
-      .populate("items.menuId");
+      .populate("tableId", "tableNumber areaName availabilityStatus branch")
+      .populate("items.menuId", "name category price")
+      .lean();
 
     if (cart) {
-      // Ensure recalculation in case fields were unset
       recalculateCart(cart);
     }
 
-    // If no active items exist for this table, ensure table is marked AVAILABLE
+    // If no active items exist for this table, ensure table is marked AVAILABLE in background
     if (!cart || !cart.items || cart.items.length === 0) {
-      await tableModel.updateOne(
-        { _id: tableId, availabilityStatus: "OCCUPIED" },
-        { $set: { availabilityStatus: "AVAILABLE" } }
-      );
+      tableModel
+        .updateOne(
+          { _id: tableId, availabilityStatus: "OCCUPIED" },
+          { $set: { availabilityStatus: "AVAILABLE" } }
+        )
+        .catch(() => {});
     }
 
     return res.status(200).json({
@@ -207,6 +222,16 @@ async function getKitchenOrders(req, res) {
       targetBranch = staffBranch;
     }
 
+    const cacheKey = `kitchen:${req.user?.organizationId ? String(req.user.organizationId) : "ALL"}:${targetBranch ? String(targetBranch) : "ALL"}`;
+    const cachedKitchen = appCache.get(cacheKey);
+    if (cachedKitchen) {
+      res.setHeader("X-Cache", "HIT");
+      return res.status(200).json({
+        success: true,
+        data: cachedKitchen,
+      });
+    }
+
     // Query active kitchen orders (PENDING with items, ORDERED, PREPARING, READY)
     let query = {
       status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
@@ -232,8 +257,8 @@ async function getKitchenOrders(req, res) {
           },
         },
       })
-      .populate("items.menuId", "name category price")
-      .sort({ createdAt: 1 });
+      .sort({ createdAt: 1 })
+      .lean();
 
     // Multi-tenant branch filtering: direct branch, table branch, or fallback for organization orders
     const filteredOrders = orders.filter((order) => {
@@ -263,23 +288,24 @@ async function getKitchenOrders(req, res) {
       return true;
     });
 
-    // Format output
+    // Format output (already lean plain objects)
     const formattedOrders = activeOrders.map((order) => {
-      const orderObj = order.toObject();
-      if (!orderObj.orderNumber) {
-        orderObj.orderNumber = `#${order._id.toString().slice(-4).toUpperCase()}`;
+      if (!order.orderNumber) {
+        order.orderNumber = `#${order._id.toString().slice(-4).toUpperCase()}`;
       }
-      if (!orderObj.kitchenStatus) {
-        orderObj.kitchenStatus =
-          orderObj.status === "PREPARING"
+      if (!order.kitchenStatus) {
+        order.kitchenStatus =
+          order.status === "PREPARING"
             ? "PREPARING"
-            : orderObj.status === "READY"
+            : order.status === "READY"
             ? "READY"
             : "NEW";
       }
-      return orderObj;
+      return order;
     });
 
+    appCache.set(cacheKey, formattedOrders, 4000); // 4s micro-cache (invalidated immediately on mutations)
+    res.setHeader("X-Cache", "MISS");
     return res.status(200).json({
       success: true,
       data: formattedOrders,
@@ -332,6 +358,7 @@ async function removeFromCart(req, res) {
     }
 
     await cart.save();
+    invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
 
     const branchIdStr = cart.branchId ? cart.branchId.toString() : null;
 
@@ -429,6 +456,7 @@ async function updateItemQuantity(req, res) {
     }
 
     await cart.save();
+    invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
 
     const branchIdStr = cart.branchId ? cart.branchId.toString() : null;
 
@@ -629,6 +657,7 @@ async function takeOrder(req, res) {
 
     recalculateCart(cart);
     await cart.save();
+    invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
 
     // Realtime Socket.IO emission to branch room
     const branchIdStr = branchId ? branchId.toString() : null;
@@ -730,6 +759,7 @@ async function payOrder(req, res) {
     cart.paidAt = new Date();
     recalculateCart(cart);
     await cart.save();
+    invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
 
     const targetTableId = tableId || cart.tableId;
 
@@ -865,6 +895,7 @@ async function updateKitchenOrderStatus(req, res) {
     }
 
     await order.save();
+    invalidateOrderRelatedCaches(order.organization || req.user?.organizationId);
 
     const branchId =
       order.branchId ||
@@ -947,67 +978,105 @@ async function getOrderHistory(req, res) {
       }
     }
 
-    const orders = await cartModel
-      .find(filter)
-      .populate({
-        path: "tableId",
-        select: "tableNumber areaName",
-        populate: {
-          path: "areaName",
-          select: "areaName",
-        },
-      })
-      .sort({ createdAt: -1 });
-
-    // Calculate total summary metrics
-    const totalOrders = orders.length;
-    const completedOrders = orders.filter((o) => o.status === "COMPLETED");
-    const activeCount = orders.filter((o) => ["PENDING", "ORDERED", "PREPARING", "READY"].includes(o.status)).length;
-    const cancelledCount = orders.filter((o) => o.status === "CANCELLED").length;
-
     // Financial Privacy: ONLY Admin / SuperAdmin can see revenue metrics!
     const canViewFinances = isSuperAdmin || isOwnerOrAdmin;
-    const totalRevenue = canViewFinances
-      ? completedOrders.reduce((acc, curr) => acc + (curr.totalAmount || 0), 0)
-      : null;
 
-    // Reference revenues (Today, Yesterday, This Month) for quick reference
-    let todayRevenue = 0;
-    let yesterdayRevenue = 0;
-    let thisMonthRevenue = 0;
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    const startOfYesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const endOfYesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 59, 59, 999);
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+    const minDate = startOfYesterday < startOfMonth ? startOfYesterday : startOfMonth;
 
-    if (canViewFinances) {
-      const now = new Date();
-      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-
-      const startOfYesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
-      const endOfYesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 59, 59, 999);
-
-      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-      const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-
-      const minDate = startOfYesterday < startOfMonth ? startOfYesterday : startOfMonth;
-
-      const baseOrgFilter = { "items.0": { $exists: true }, status: "COMPLETED" };
-      if (req.user?.organizationId) baseOrgFilter.organization = req.user.organizationId;
-      if (targetBranch) baseOrgFilter.branchId = targetBranch;
-      baseOrgFilter.createdAt = { $gte: minDate, $lte: endOfMonth };
-
-      const monthOrders = await cartModel.find(baseOrgFilter, "totalAmount createdAt").lean();
-      monthOrders.forEach((o) => {
-        const amt = Number(o.totalAmount) || 0;
-        const d = new Date(o.createdAt);
-        if (d >= startOfMonth && d <= endOfMonth) {
-          thisMonthRevenue += amt;
-        }
-        if (d >= startOfToday && d <= endOfToday) {
-          todayRevenue += amt;
-        } else if (d >= startOfYesterday && d <= endOfYesterday) {
-          yesterdayRevenue += amt;
-        }
-      });
+    const mongoose = require("mongoose");
+    const baseOrgFilter = { "items.0": { $exists: true }, status: "COMPLETED", createdAt: { $gte: minDate, $lte: endOfMonth } };
+    if (req.user?.organizationId) {
+      baseOrgFilter.organization = mongoose.Types.ObjectId.isValid(req.user.organizationId)
+        ? new mongoose.Types.ObjectId(req.user.organizationId)
+        : req.user.organizationId;
     }
+    if (targetBranch) {
+      baseOrgFilter.branchId = mongoose.Types.ObjectId.isValid(targetBranch)
+        ? new mongoose.Types.ObjectId(targetBranch)
+        : targetBranch;
+    }
+
+    // Run orders query + revenue aggregation in parallel (1 roundtrip instead of 2!)
+    const [orders, revAgg] = await Promise.all([
+      cartModel
+        .find(filter)
+        .populate({
+          path: "tableId",
+          select: "tableNumber areaName",
+          populate: {
+            path: "areaName",
+            select: "areaName",
+          },
+        })
+        .sort({ createdAt: -1 })
+        .lean(),
+      canViewFinances
+        ? cartModel.aggregate([
+            { $match: baseOrgFilter },
+            {
+              $group: {
+                _id: null,
+                thisMonthRevenue: {
+                  $sum: {
+                    $cond: [
+                      { $and: [{ $gte: ["$createdAt", startOfMonth] }, { $lte: ["$createdAt", endOfMonth] }] },
+                      { $ifNull: ["$totalAmount", 0] },
+                      0,
+                    ],
+                  },
+                },
+                todayRevenue: {
+                  $sum: {
+                    $cond: [
+                      { $and: [{ $gte: ["$createdAt", startOfToday] }, { $lte: ["$createdAt", endOfToday] }] },
+                      { $ifNull: ["$totalAmount", 0] },
+                      0,
+                    ],
+                  },
+                },
+                yesterdayRevenue: {
+                  $sum: {
+                    $cond: [
+                      { $and: [{ $gte: ["$createdAt", startOfYesterday] }, { $lte: ["$createdAt", endOfYesterday] }] },
+                      { $ifNull: ["$totalAmount", 0] },
+                      0,
+                    ],
+                  },
+                },
+              },
+            },
+          ])
+        : Promise.resolve([]),
+    ]);
+
+    // Calculate total summary metrics in a single pass
+    const totalOrders = orders.length;
+    let totalRevenueSum = 0;
+    let activeCount = 0;
+    let cancelledCount = 0;
+
+    for (const o of orders) {
+      if (o.status === "COMPLETED") {
+        totalRevenueSum += Number(o.totalAmount) || 0;
+      } else if (o.status === "CANCELLED") {
+        cancelledCount++;
+      } else if (o.status === "PENDING" || o.status === "ORDERED" || o.status === "PREPARING" || o.status === "READY") {
+        activeCount++;
+      }
+    }
+
+    const totalRevenue = canViewFinances ? totalRevenueSum : null;
+    const revRow = revAgg[0] || {};
+    const todayRevenue = canViewFinances ? Number(revRow.todayRevenue) || 0 : 0;
+    const yesterdayRevenue = canViewFinances ? Number(revRow.yesterdayRevenue) || 0 : 0;
+    const thisMonthRevenue = canViewFinances ? Number(revRow.thisMonthRevenue) || 0 : 0;
 
     return res.status(200).json({
       success: true,
@@ -1034,14 +1103,35 @@ async function getOrderHistory(req, res) {
 async function getPosStats(req, res) {
   try {
     const orgId = req.user?.organizationId;
-    let query = { "items.0": { $exists: true } };
-    if (orgId) query.organization = orgId;
+    const isSuperAdmin = req.user?.systemRole === 'SUPER_ADMIN';
+    const isOwnerOrAdmin = req.user?.organizationRole === 'OWNER' || req.user?.organizationRole === 'ADMIN' || req.user?.role === 'Admin';
+    const canViewFinances = isSuperAdmin || isOwnerOrAdmin;
 
-    const orders = await cartModel.find(query).lean();
+    const cacheKey = `stats:${orgId ? String(orgId) : "ALL"}:${canViewFinances ? "fin" : "ops"}`;
+    const cached = appCache.get(cacheKey);
+    if (cached) {
+      res.setHeader("X-Cache", "HIT");
+      return res.status(200).json({ success: true, data: cached });
+    }
 
     const now = new Date();
     const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+
+    // Only scan this month's orders + any currently active orders (never full historical table!)
+    let query = {
+      "items.0": { $exists: true },
+      $or: [
+        { createdAt: { $gte: startOfMonth } },
+        { status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] } },
+      ],
+    };
+    if (orgId) query.organization = orgId;
+
+    const orders = await cartModel
+      .find(query)
+      .select("status totalAmount orderType createdAt updatedAt")
+      .lean();
 
     let totalSalesMonth = 0;
     let dineInSales = 0;
@@ -1051,13 +1141,13 @@ async function getPosStats(req, res) {
     let takeawayCountToday = 0;
     let deliveryActiveCount = 0;
 
-    orders.forEach((o) => {
+    for (const o of orders) {
       const orderDate = new Date(o.createdAt || o.updatedAt);
       const isThisMonth = orderDate >= startOfMonth;
       const isToday = orderDate >= startOfDay;
       const amount = Number(o.totalAmount) || 0;
       const type = (o.orderType || "DINE-IN").toUpperCase();
-      const isActive = ["PENDING", "ORDERED", "PREPARING", "READY"].includes(o.status);
+      const isActive = o.status === "PENDING" || o.status === "ORDERED" || o.status === "PREPARING" || o.status === "READY";
 
       if (o.status === "COMPLETED" && isThisMonth) {
         totalSalesMonth += amount;
@@ -1078,24 +1168,24 @@ async function getPosStats(req, res) {
         if (type.includes("DINE")) dineInActiveCount++;
         else if (type.includes("DELIVERY")) deliveryActiveCount++;
       }
-    });
+    }
 
-    const isSuperAdmin = req.user?.systemRole === 'SUPER_ADMIN';
-    const isOwnerOrAdmin = req.user?.organizationRole === 'OWNER' || req.user?.organizationRole === 'ADMIN' || req.user?.role === 'Admin';
-    const canViewFinances = isSuperAdmin || isOwnerOrAdmin;
+    const payload = {
+      totalSalesMonth: canViewFinances ? totalSalesMonth : null,
+      dineInSales: canViewFinances ? dineInSales : null,
+      takeawaySales: canViewFinances ? takeawaySales : null,
+      deliverySales: canViewFinances ? deliverySales : null,
+      dineInActiveCount,
+      takeawayCountToday,
+      deliveryActiveCount,
+      canViewFinances,
+    };
 
+    appCache.set(cacheKey, payload, 15000);
+    res.setHeader("X-Cache", "MISS");
     return res.status(200).json({
       success: true,
-      data: {
-        totalSalesMonth: canViewFinances ? totalSalesMonth : null,
-        dineInSales: canViewFinances ? dineInSales : null,
-        takeawaySales: canViewFinances ? takeawaySales : null,
-        deliverySales: canViewFinances ? deliverySales : null,
-        dineInActiveCount,
-        takeawayCountToday,
-        deliveryActiveCount,
-        canViewFinances,
-      },
+      data: payload,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
@@ -1158,6 +1248,7 @@ async function releaseTable(req, res) {
       null;
 
     const branchIdStr = branchId ? branchId.toString() : null;
+    invalidateOrderRelatedCaches(table.organization || req.user?.organizationId);
 
     emitToBranch(branchIdStr, "table_updated", {
       tableId: table._id,
@@ -1207,6 +1298,7 @@ async function cancelOrder(req, res) {
     cart.cancelledAt = now;
     cart.notes = (cart.notes ? cart.notes + " | " : "") + `Cancelled: ${reason}`;
     await cart.save();
+    invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
 
     const targetTableId = tableId || cart.tableId;
     if (targetTableId) {
@@ -1347,6 +1439,7 @@ async function createTakeawayOrder(req, res) {
     });
 
     await newCart.save();
+    invalidateOrderRelatedCaches(orgId);
 
     // Broadcast to kitchen & branch displays
     const branchIdStr = branchId ? branchId.toString() : null;
@@ -1413,7 +1506,7 @@ async function getTakeawayOrders(req, res) {
       ...(targetBranch ? { branchId: targetBranch } : {}),
     };
 
-    const orders = await cartModel.find(filter).sort({ createdAt: -1 });
+    const orders = await cartModel.find(filter).sort({ createdAt: -1 }).limit(300).lean();
 
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);

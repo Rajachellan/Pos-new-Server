@@ -6,6 +6,7 @@ const Role = require('../model/roleSchema');
 const Branch = require('../model/branchSchema');
 const generateToken = require('../utils/generateToken');
 const { logAudit } = require('../utils/auditLogger');
+const { invalidateUserContextCache } = require('../middleware/authMiddleware');
 
 // 1. User Register (Tenant-Scoped with Petpooja Workflow)
 async function userRegister(req, res) {
@@ -385,7 +386,8 @@ async function getUserProfile(req, res) {
           path: 'permissions',
           select: 'name key module action',
         },
-      });
+      })
+      .lean();
 
     if (!user) {
       return res.status(404).json({
@@ -401,10 +403,11 @@ async function getUserProfile(req, res) {
     const isBranchLocked = isStaff && !!user.branch;
     const canViewFinances = isSuperAdmin || isOwnerOrAdmin;
 
+    res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
     return res.status(200).json({
       success: true,
       data: {
-        ...user.toObject(),
+        ...user,
         isBranchLocked,
         isAdmin: isSuperAdmin || isOwnerOrAdmin,
         isManager,
@@ -440,7 +443,8 @@ async function listOrganizationUsers(req, res) {
       .sort({ createdAt: -1 })
       .populate('organization', 'name slug')
       .populate('branch', 'branchName branchCode')
-      .populate('role', 'name key');
+      .populate('role', 'name key')
+      .lean();
 
     return res.status(200).json({
       success: true,
@@ -541,6 +545,7 @@ async function updateUser(req, res) {
     }
 
     await user.save();
+    invalidateUserContextCache(user._id);
 
     await logAudit({
       req,
@@ -603,6 +608,7 @@ async function deleteUser(req, res) {
     // Soft delete: set status to INACTIVE
     user.status = 'INACTIVE';
     await user.save();
+    invalidateUserContextCache(user._id);
 
     await logAudit({
       req,

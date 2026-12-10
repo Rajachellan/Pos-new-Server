@@ -1,5 +1,20 @@
 const branchModel = require('../model/branchSchema');
 const { logAudit } = require('../utils/auditLogger');
+const { appCache } = require('../utils/cache');
+
+const BRANCH_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+function invalidateBranchCache(orgId, branchId) {
+  appCache.invalidatePrefix(orgId ? `branch:${String(orgId)}` : 'branch:');
+  appCache.invalidatePrefix('branch:ALL');
+  if (branchId) {
+    appCache.delete(`branch_doc:${String(branchId)}`);
+    appCache.invalidatePrefix(`branch_id:${String(branchId)}`);
+  } else {
+    appCache.invalidatePrefix('branch_doc:');
+    appCache.invalidatePrefix('branch_id:');
+  }
+}
 
 // 1. Add Branch (Tenant-Scoped)
 async function addBranch(req, res) {
@@ -76,6 +91,7 @@ async function addBranch(req, res) {
     });
 
     await newBranch.save();
+    invalidateBranchCache(orgId, newBranch._id);
 
     await logAudit({
       req,
@@ -98,16 +114,32 @@ async function addBranch(req, res) {
   }
 }
 
-// 2. Get Branches (Tenant-Scoped)
+// 2. Get Branches (Tenant-Scoped + Cached)
 async function getBranch(req, res) {
   try {
     const orgId = req.organizationId || req.user.organizationId;
+    const cacheKey = `branch:${orgId ? String(orgId) : 'ALL'}:all`;
+    const cached = appCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
+      return res.status(200).json({
+        success: true,
+        message: 'Data Fetched',
+        data: cached,
+      });
+    }
+
     const filter = orgId ? { organization: orgId } : {};
 
     const branches = await branchModel.find(filter)
       .populate('createdBy', '_id name email')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
+    appCache.set(cacheKey, branches, BRANCH_CACHE_TTL_MS);
+    res.setHeader('X-Cache', 'MISS');
+    res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
     return res.status(200).json({
       success: true,
       message: 'Data Fetched',
@@ -121,16 +153,30 @@ async function getBranch(req, res) {
   }
 }
 
-// 2b. Get Single Branch Details
+// 2b. Get Single Branch Details (Cached)
 async function getBranchById(req, res) {
   const { id } = req.params;
   const orgId = req.organizationId || req.user?.organizationId;
 
   try {
+    const cacheKey = `branch_id:${String(id)}:${orgId ? String(orgId) : 'ALL'}`;
+    const cached = appCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.setHeader('Cache-Control', 'private, max-age=60, stale-while-revalidate=300');
+      return res.status(200).json({
+        success: true,
+        message: 'Branch details fetched',
+        data: cached,
+      });
+    }
+
     const branch = await branchModel.findOne({
       _id: id,
       ...(orgId ? { organization: orgId } : {}),
-    }).populate('organization', 'name legalName logoUrl address phno gstNumber');
+    })
+      .populate('organization', 'name legalName logoUrl address phno gstNumber')
+      .lean();
 
     if (!branch) {
       return res.status(404).json({
@@ -139,6 +185,9 @@ async function getBranchById(req, res) {
       });
     }
 
+    appCache.set(cacheKey, branch, BRANCH_CACHE_TTL_MS);
+    res.setHeader('X-Cache', 'MISS');
+    res.setHeader('Cache-Control', 'private, max-age=60, stale-while-revalidate=300');
     return res.status(200).json({
       success: true,
       message: 'Branch details fetched',
@@ -152,7 +201,7 @@ async function getBranchById(req, res) {
   }
 }
 
-// 3. Get Branch By Role / Scope
+// 3. Get Branch By Role / Scope (Cached)
 async function getBranchByRole(req, res) {
   try {
     const orgId = req.organizationId || req.user?.organizationId;
@@ -168,12 +217,28 @@ async function getBranchByRole(req, res) {
 
     // Only Staff is locked to their designated branch; Admin and Manager can access all branches
     const staffBranch = req.user?.branch || req.user?.branchId;
-    if (req.user && !isSuperAdmin && !isOwnerOrAdmin && !isManager && staffBranch) {
+    const lockedBranch = req.user && !isSuperAdmin && !isOwnerOrAdmin && !isManager && staffBranch ? String(staffBranch) : 'ALL';
+    if (lockedBranch !== 'ALL') {
       filter._id = staffBranch;
     }
 
-    const data = await branchModel.find(filter).sort({ branchName: 1 });
+    const cacheKey = `branch:${orgId ? String(orgId) : 'ALL'}:role:${lockedBranch}`;
+    const cached = appCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
+      return res.status(200).json({
+        success: true,
+        message: 'Data Fetched',
+        data: cached,
+      });
+    }
 
+    const data = await branchModel.find(filter).sort({ branchName: 1 }).lean();
+
+    appCache.set(cacheKey, data, BRANCH_CACHE_TTL_MS);
+    res.setHeader('X-Cache', 'MISS');
+    res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
     return res.status(200).json({
       success: true,
       message: 'Data Fetched',
@@ -229,6 +294,7 @@ async function updateBranch(req, res) {
     if (isActive !== undefined) branch.isActive = Boolean(isActive);
 
     await branch.save();
+    invalidateBranchCache(orgId, branch._id);
 
     await logAudit({
       req,
@@ -275,6 +341,7 @@ async function deleteBranch(req, res) {
     if (linkedAreasCount > 0) {
       branch.isActive = false;
       await branch.save();
+      invalidateBranchCache(orgId, branch._id);
 
       await logAudit({
         req,
@@ -291,6 +358,7 @@ async function deleteBranch(req, res) {
     }
 
     await branchModel.findByIdAndDelete(id);
+    invalidateBranchCache(orgId, id);
 
     await logAudit({
       req,

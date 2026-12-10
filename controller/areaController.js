@@ -1,6 +1,16 @@
 const areaModel = require('../model/areaSchema');
 const branchModel = require('../model/branchSchema');
 const { logAudit } = require('../utils/auditLogger');
+const { appCache } = require('../utils/cache');
+
+const AREA_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+function invalidateAreaCache(orgId) {
+  appCache.invalidatePrefix(orgId ? `area:${String(orgId)}` : 'area:');
+  appCache.invalidatePrefix('area:ALL');
+  appCache.invalidatePrefix(orgId ? `tables:${String(orgId)}` : 'tables:');
+  appCache.invalidatePrefix('tables:ALL');
+}
 
 // 1. Add Area (Tenant-Scoped)
 async function addArea(req, res) {
@@ -71,6 +81,7 @@ async function addArea(req, res) {
     });
 
     await newArea.save();
+    invalidateAreaCache(orgId);
 
     await logAudit({
       req,
@@ -131,6 +142,18 @@ async function getAreaByBranch(req, res) {
       }
     }
 
+    const cacheKey = `area:${orgId ? String(orgId) : 'ALL'}:branch:${targetBranch ? String(targetBranch) : 'ALL'}`;
+    const cached = appCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
+      return res.status(200).json({
+        success: true,
+        message: 'Data Fetched',
+        data: cached,
+      });
+    }
+
     const filter = {
       ...(orgId ? { organization: orgId } : {}),
       ...(targetBranch ? { branchName: targetBranch } : {}),
@@ -138,8 +161,12 @@ async function getAreaByBranch(req, res) {
 
     const data = await areaModel.find(filter)
       .populate('branchName', 'branchName branchCode')
-      .sort({ areaName: 1 });
+      .sort({ areaName: 1 })
+      .lean();
 
+    appCache.set(cacheKey, data, AREA_CACHE_TTL_MS);
+    res.setHeader('X-Cache', 'MISS');
+    res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
     return res.status(200).json({
       success: true,
       message: 'Data Fetched',
@@ -153,17 +180,33 @@ async function getAreaByBranch(req, res) {
   }
 }
 
-// 3. Get All Areas for Organization
+// 3. Get All Areas for Organization (Cached)
 async function getAllArea(req, res) {
   const orgId = req.organizationId || req.user.organizationId;
 
   try {
+    const cacheKey = `area:${orgId ? String(orgId) : 'ALL'}:all`;
+    const cached = appCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
+      return res.status(200).json({
+        success: true,
+        message: 'Data Fetched',
+        data: cached,
+      });
+    }
+
     const filter = orgId ? { organization: orgId } : {};
 
     const data = await areaModel.find(filter)
       .populate('branchName', 'branchName branchCode')
-      .sort({ areaName: 1 });
+      .sort({ areaName: 1 })
+      .lean();
 
+    appCache.set(cacheKey, data, AREA_CACHE_TTL_MS);
+    res.setHeader('X-Cache', 'MISS');
+    res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
     return res.status(200).json({
       success: true,
       message: 'Data Fetched',
@@ -209,6 +252,7 @@ async function updateArea(req, res) {
     }
 
     await area.save();
+    invalidateAreaCache(orgId);
 
     await logAudit({
       req,
@@ -260,6 +304,7 @@ async function deleteArea(req, res) {
     }
 
     await areaModel.findByIdAndDelete(id);
+    invalidateAreaCache(orgId);
 
     await logAudit({
       req,

@@ -5,7 +5,7 @@ const { logAudit } = require('../utils/auditLogger');
 // High-Speed In-Memory Cache for Menus and Categories
 const menuCache = new Map();
 const categoryCache = new Map();
-const CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes TTL
+const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes TTL (invalidated immediately on writes)
 
 function invalidateMenuCache(orgId) {
   if (orgId) {
@@ -92,7 +92,7 @@ async function getMenuFun(req, res) {
     const cached = menuCache.get(orgKey);
     if (cached && now - cached.timestamp < CACHE_TTL_MS) {
       res.setHeader('X-Cache', 'HIT');
-      res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
+      res.setHeader('Cache-Control', 'private, max-age=60, stale-while-revalidate=300');
       return res.status(200).json({
         success: true,
         message: 'Data Fetched (cached)',
@@ -111,7 +111,7 @@ async function getMenuFun(req, res) {
     menuCache.set(orgKey, { timestamp: now, data: getData });
 
     res.setHeader('X-Cache', 'MISS');
-    res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
+    res.setHeader('Cache-Control', 'private, max-age=60, stale-while-revalidate=300');
     return res.status(200).json({
       success: true,
       message: 'Data Fetched',
@@ -241,7 +241,7 @@ async function getCategoriesFun(req, res) {
     const cached = categoryCache.get(orgKey);
     if (cached && now - cached.timestamp < CACHE_TTL_MS) {
       res.setHeader('X-Cache', 'HIT');
-      res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
+      res.setHeader('Cache-Control', 'private, max-age=60, stale-while-revalidate=300');
       return res.status(200).json({
         success: true,
         message: 'Categories fetched successfully (cached)',
@@ -286,7 +286,7 @@ async function getCategoriesFun(req, res) {
     categoryCache.set(orgKey, { timestamp: now, data: result });
 
     res.setHeader('X-Cache', 'MISS');
-    res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
+    res.setHeader('Cache-Control', 'private, max-age=60, stale-while-revalidate=300');
     return res.status(200).json({
       success: true,
       message: 'Categories fetched successfully',

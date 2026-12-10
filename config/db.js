@@ -10,7 +10,12 @@ async function dbConnect() {
             throw new Error(" MONGO_URI is missing")
         }
 
-        await mongoose.connect(MONGO_URI)
+        await mongoose.connect(MONGO_URI, {
+            maxPoolSize: 20,
+            minPoolSize: 5,
+            serverSelectionTimeoutMS: 5000,
+            socketTimeoutMS: 45000,
+        })
 
         // Ensure all core schemas are registered
         require('../model/organizationSchema');

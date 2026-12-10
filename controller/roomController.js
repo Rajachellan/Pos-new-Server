@@ -4,6 +4,14 @@ const Cart = require('../model/cartSchema');
 const Branch = require('../model/branchSchema');
 const { logAudit } = require('../utils/auditLogger');
 const { emitToBranch } = require('../utils/socket');
+const { appCache } = require('../utils/cache');
+
+const ROOM_CACHE_TTL_MS = 30 * 1000; // 30s TTL (invalidated immediately on writes)
+
+function invalidateRoomCache(orgId) {
+  appCache.invalidatePrefix(orgId ? `rooms:${String(orgId)}` : 'rooms:');
+  appCache.invalidatePrefix('rooms:ALL');
+}
 
 // 1. Get All Rooms for Branch / Organization
 async function getRooms(req, res) {
@@ -16,6 +24,13 @@ async function getRooms(req, res) {
       if (defaultBranch) targetBranch = defaultBranch._id;
     }
 
+    const cacheKey = `rooms:${orgId ? String(orgId) : 'ALL'}:${targetBranch ? String(targetBranch) : 'ALL'}`;
+    const cached = appCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      return res.status(200).json({ success: true, data: cached });
+    }
+
     const filter = {
       ...(orgId ? { organization: orgId } : {}),
       ...(targetBranch ? { branch: targetBranch } : {}),
@@ -24,8 +39,11 @@ async function getRooms(req, res) {
     const rooms = await Room.find(filter)
       .populate('currentBooking')
       .populate('branch', 'branchName branchCode')
-      .sort({ number: 1 });
+      .sort({ number: 1 })
+      .lean();
 
+    appCache.set(cacheKey, rooms, ROOM_CACHE_TTL_MS);
+    res.setHeader('X-Cache', 'MISS');
     return res.status(200).json({
       success: true,
       data: rooms,
@@ -84,6 +102,7 @@ async function createRoom(req, res) {
     });
 
     await newRoom.save();
+    invalidateRoomCache(orgId);
 
     await logAudit({
       req,
@@ -141,6 +160,7 @@ async function checkInGuest(req, res) {
     room.status = 'OCCUPIED';
     room.currentBooking = booking._id;
     await room.save();
+    invalidateRoomCache(room.organization);
 
     emitToBranch(room.branch.toString(), 'room_updated', {
       roomId: room._id,
@@ -211,6 +231,7 @@ async function checkOutGuest(req, res) {
       { bookingId: booking._id, status: { $ne: 'COMPLETED' } },
       { $set: { status: 'COMPLETED', kitchenStatus: 'SERVED', paidAt: now } }
     );
+    invalidateRoomCache(booking.organization);
 
     emitToBranch(booking.branch.toString(), 'room_updated', {
       roomId: room?._id,
@@ -243,7 +264,8 @@ async function getRoomHistory(req, res) {
     const bookings = await RoomBooking.find(filter)
       .populate('room', 'number roomType pricePerNight')
       .populate('branch', 'branchName')
-      .sort({ checkOutAt: -1 });
+      .sort({ checkOutAt: -1 })
+      .lean();
 
     return res.status(200).json({
       success: true,

@@ -8,7 +8,7 @@ const Organization = require('../model/organizationSchema');
 
 // High-Speed In-Memory Cache for Authenticated User Context
 const userContextCache = new Map();
-const USER_CACHE_TTL_MS = 60 * 1000; // 60 seconds TTL
+const USER_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL
 
 function invalidateUserContextCache(userId) {
   if (userId) {
@@ -34,7 +34,8 @@ async function populateUserContext(decoded) {
         select: 'key module action',
       },
     })
-    .select('-password');
+    .select('-password')
+    .lean();
 
   if (!user) return null;
   if (user.status !== 'ACTIVE') {
@@ -43,30 +44,34 @@ async function populateUserContext(decoded) {
     throw error;
   }
 
-  // Check organization status for non-superadmin
-  let organization = null;
-  if (user.systemRole !== 'SUPER_ADMIN' && user.organization) {
-    organization = await Organization.findById(user.organization);
-    if (!organization || organization.status !== 'ACTIVE') {
-      const error = new Error('Organization is inactive or suspended');
-      error.statusCode = 403;
-      throw error;
-    }
+  // Run organization status check and fallback system role lookup in parallel
+  const needsOrgCheck = user.systemRole !== 'SUPER_ADMIN' && Boolean(user.organization);
+  const needsFallbackRole =
+    !(user.role && Array.isArray(user.role.permissions)) &&
+    user.systemRole !== 'SUPER_ADMIN' &&
+    Boolean(user.organizationRole);
+
+  const [organization, systemTemplateRole] = await Promise.all([
+    needsOrgCheck ? Organization.findById(user.organization).lean() : Promise.resolve(null),
+    needsFallbackRole
+      ? Role.findOne({ key: user.organizationRole, organization: null })
+          .populate('permissions', 'key')
+          .lean()
+      : Promise.resolve(null),
+  ]);
+
+  if (needsOrgCheck && (!organization || organization.status !== 'ACTIVE')) {
+    const error = new Error('Organization is inactive or suspended');
+    error.statusCode = 403;
+    throw error;
   }
 
   // Extract permission keys
   let permissions = [];
   if (user.role && Array.isArray(user.role.permissions)) {
     permissions = user.role.permissions.map((p) => (typeof p === 'string' ? p : p.key));
-  } else if (user.systemRole !== 'SUPER_ADMIN' && user.organizationRole) {
-    // If no custom role attached, fallback to matching system template role
-    const systemTemplateRole = await Role.findOne({
-      key: user.organizationRole,
-      organization: null,
-    }).populate('permissions', 'key');
-    if (systemTemplateRole && Array.isArray(systemTemplateRole.permissions)) {
-      permissions = systemTemplateRole.permissions.map((p) => (typeof p === 'string' ? p : p.key));
-    }
+  } else if (systemTemplateRole && Array.isArray(systemTemplateRole.permissions)) {
+    permissions = systemTemplateRole.permissions.map((p) => (typeof p === 'string' ? p : p.key));
   }
 
   // Default fallback permissions if roles table was unseeded or permissions array is empty

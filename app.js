@@ -60,12 +60,17 @@ const corsOptions = {
     'Origin',
     'X-Requested-With'
   ],
-  exposedHeaders: ['Authorization', 'x-organization-id', 'x-branch-id']
+  exposedHeaders: ['Authorization', 'x-organization-id', 'x-branch-id'],
+  maxAge: 86400 // Cache CORS preflight responses for 24 hours to avoid extra OPTIONS roundtrips
 };
 
-app.use(cors(corsOptions));
+const compressionMiddleware = require('./middleware/compressionMiddleware');
 
-app.use(express.json());
+app.disable('x-powered-by');
+app.use(cors(corsOptions));
+app.use(compressionMiddleware);
+
+app.use(express.json({ limit: '5mb' }));
 
 const portNumber=process.env.PORT || 8002
 
@@ -121,13 +126,15 @@ app.use('/api',roomRoute)
 
 // Upload Routes (Cloudflare R2)
 const path = require('path');
-app.use('/uploads', express.static(path.join(__dirname, 'public/uploads')));
+app.use('/uploads', express.static(path.join(__dirname, 'public/uploads'), { maxAge: '7d', immutable: true }));
 const uploadRoute = require('./routes/uploadRoutes');
 app.use('/api', uploadRoute);
 
 
 const http = require('http')
 const server = http.createServer(app)
+server.keepAliveTimeout = 65000
+server.headersTimeout = 66000
 const { initSocket } = require('./utils/socket')
 initSocket(server)
 
