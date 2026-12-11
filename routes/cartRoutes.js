@@ -10,6 +10,7 @@ const {
 	getOrderHistory,
 	takeOrder,
 	payOrder,
+	markBillPrinted,
 	updateKitchenOrderStatus,
 	removeFromCart,
 	updateItemQuantity,
@@ -33,6 +34,7 @@ router.get('/cart/orders/history', optionalAuth, getOrderHistory)
 router.post('/take/order', optionalAuth, takeOrder)
 router.post('/orders/:orderId/confirm-kot', optionalAuth, takeOrder)
 router.post('/pay/order', optionalAuth, payOrder)
+router.post('/bill/print', optionalAuth, markBillPrinted)
 router.patch('/orders/:id/status', optionalAuth, updateKitchenOrderStatus)
 router.patch('/kitchen/orders/:id/status', optionalAuth, updateKitchenOrderStatus)
 router.post('/tables/:tableId/release', optionalAuth, releaseTable)

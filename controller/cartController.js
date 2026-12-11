@@ -12,6 +12,37 @@ function invalidateOrderRelatedCaches(orgId) {
   appCache.invalidatePrefix("kitchen:ALL");
   appCache.invalidatePrefix(orgId ? `stats:${String(orgId)}` : "stats:");
   appCache.invalidatePrefix("stats:ALL");
+  appCache.invalidatePrefix(orgId ? `history:${String(orgId)}` : "history:");
+  appCache.invalidatePrefix("history:ALL");
+  appCache.invalidatePrefix(orgId ? `rev:${String(orgId)}` : "rev:");
+  appCache.invalidatePrefix("rev:ALL");
+  appCache.invalidatePrefix(orgId ? `takeaway:${String(orgId)}` : "takeaway:");
+  appCache.invalidatePrefix("takeaway:ALL");
+}
+
+// Ultra-fast cached table->area lookup map (avoids 2 extra DB populate roundtrips on every Order History request!)
+async function getTableLookupMap(orgId) {
+  const key = `table_lookup:${orgId ? String(orgId) : "ALL"}`;
+  const cached = appCache.get(key);
+  if (cached) return cached;
+
+  const filter = orgId ? { organization: orgId } : {};
+  const tables = await tableModel
+    .find(filter)
+    .select("_id tableNumber areaName")
+    .populate("areaName", "areaName")
+    .lean();
+
+  const map = new Map();
+  for (const t of tables) {
+    map.set(t._id.toString(), {
+      _id: t._id,
+      tableNumber: t.tableNumber,
+      areaName: t.areaName ? { _id: t.areaName._id, areaName: t.areaName.areaName } : undefined,
+    });
+  }
+  appCache.set(key, map, 5 * 60 * 1000);
+  return map;
 }
 
 function recalculateCart(cart) {
@@ -140,6 +171,20 @@ async function addToCart(req, res) {
 
     recalculateCart(cart);
     await cart.save();
+
+    // Mark table OCCUPIED immediately once items are added so it shows as Unsettled with Settle button on Floors & Tables
+    if (tableId && cart.items.length > 0) {
+      await tableModel.updateOne(
+        { _id: tableId, availabilityStatus: { $ne: "OCCUPIED" } },
+        { $set: { availabilityStatus: "OCCUPIED" } }
+      );
+      const branchIdStr = branchId ? branchId.toString() : null;
+      emitToBranch(branchIdStr, "table_updated", {
+        tableId,
+        availabilityStatus: "OCCUPIED",
+      });
+    }
+
     invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
 
     return res.status(200).json({
@@ -334,6 +379,14 @@ async function removeFromCart(req, res) {
       });
     }
 
+    if (cart.billPrinted) {
+      return res.status(403).json({
+        success: false,
+        code: "BILL_LOCKED",
+        message: "Bill has already been printed. Items cannot be removed after printing the bill.",
+      });
+    }
+
     const itemToRemove = cart.items.find((item) => {
       if (itemId && item._id.toString() === itemId) return true;
       if (menuId && item.menuId && item.menuId.toString() === menuId) return true;
@@ -432,6 +485,13 @@ async function updateItemQuantity(req, res) {
     }
 
     if (action === "decrease") {
+      if (cart.billPrinted) {
+        return res.status(403).json({
+          success: false,
+          code: "BILL_LOCKED",
+          message: "Bill has already been printed. Item quantities cannot be reduced or removed after billing.",
+        });
+      }
       if (item.quantity > 1) {
         item.quantity -= 1;
         if (cart.status !== "PENDING") {
@@ -511,6 +571,14 @@ async function cancelOrder(req, res) {
       }).sort({ createdAt: -1 });
     }
 
+    if (cart && cart.billPrinted) {
+      return res.status(403).json({
+        success: false,
+        code: "BILL_LOCKED",
+        message: "Bill has already been printed. Order cannot be cancelled after printing the bill.",
+      });
+    }
+
     const targetTableId = tableId || cart?.tableId;
 
     if (cart) {
@@ -574,6 +642,14 @@ async function toggleGst(req, res) {
       return res.status(404).json({
         success: false,
         message: "Cart not found",
+      });
+    }
+
+    if (cart.billPrinted) {
+      return res.status(403).json({
+        success: false,
+        code: "BILL_LOCKED",
+        message: "Bill has already been printed. GST cannot be changed after billing.",
       });
     }
 
@@ -932,18 +1008,8 @@ async function updateKitchenOrderStatus(req, res) {
 
 async function getOrderHistory(req, res) {
   try {
-    const { status, startDate, endDate } = req.query;
-    let filter = {
-      $or: [
-        { "items.0": { $exists: true } },
-        { status: "CANCELLED" },
-        { status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] } },
-      ],
-    };
-
-    if (req.user?.organizationId) {
-      filter.organization = req.user.organizationId;
-    }
+    const { status, startDate, endDate, limit } = req.query;
+    const orgId = req.user?.organizationId || null;
 
     let targetBranch = req.query.branchId;
     if (targetBranch === "ALL" || targetBranch === "all") targetBranch = null;
@@ -955,6 +1021,24 @@ async function getOrderHistory(req, res) {
     // Only Staff is locked to their designated branch (Admin & Manager can view all)
     if (!isSuperAdmin && !isOwnerOrAdmin && !isManager && staffBranch) {
       targetBranch = staffBranch;
+    }
+
+    const canViewFinances = isSuperAdmin || isOwnerOrAdmin;
+    const maxDocs = Math.min(Math.max(parseInt(limit, 10) || 500, 1), 2000);
+
+    // Check high-speed server memory cache first (< 2ms!)
+    const cacheKey = `history:${orgId ? String(orgId) : "ALL"}:${targetBranch ? String(targetBranch) : "ALL"}:${status || "ALL"}:${startDate || ""}:${endDate || ""}:${canViewFinances ? "fin" : "ops"}:${maxDocs}`;
+    const cachedResponse = appCache.get(cacheKey);
+    if (cachedResponse) {
+      res.setHeader("X-Cache", "HIT");
+      res.setHeader("Cache-Control", "private, max-age=15, stale-while-revalidate=60");
+      return res.status(200).json(cachedResponse);
+    }
+
+    // Index-friendly MongoDB filter (no top-level $or that kills index scans!)
+    const filter = {};
+    if (orgId) {
+      filter.organization = orgId;
     }
     if (targetBranch) {
       filter.branchId = targetBranch;
@@ -978,9 +1062,6 @@ async function getOrderHistory(req, res) {
       }
     }
 
-    // Financial Privacy: ONLY Admin / SuperAdmin can see revenue metrics!
-    const canViewFinances = isSuperAdmin || isOwnerOrAdmin;
-
     const now = new Date();
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
@@ -990,12 +1071,16 @@ async function getOrderHistory(req, res) {
     const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
     const minDate = startOfYesterday < startOfMonth ? startOfYesterday : startOfMonth;
 
+    // Cached revenue glance (Today / Yesterday / This Month)
+    const revCacheKey = `rev:${orgId ? String(orgId) : "ALL"}:${targetBranch ? String(targetBranch) : "ALL"}`;
+    const cachedRev = canViewFinances ? appCache.get(revCacheKey) : null;
+
     const mongoose = require("mongoose");
-    const baseOrgFilter = { "items.0": { $exists: true }, status: "COMPLETED", createdAt: { $gte: minDate, $lte: endOfMonth } };
-    if (req.user?.organizationId) {
-      baseOrgFilter.organization = mongoose.Types.ObjectId.isValid(req.user.organizationId)
-        ? new mongoose.Types.ObjectId(req.user.organizationId)
-        : req.user.organizationId;
+    const baseOrgFilter = { status: "COMPLETED", createdAt: { $gte: minDate, $lte: endOfMonth } };
+    if (orgId) {
+      baseOrgFilter.organization = mongoose.Types.ObjectId.isValid(orgId)
+        ? new mongoose.Types.ObjectId(orgId)
+        : orgId;
     }
     if (targetBranch) {
       baseOrgFilter.branchId = mongoose.Types.ObjectId.isValid(targetBranch)
@@ -1003,21 +1088,16 @@ async function getOrderHistory(req, res) {
         : targetBranch;
     }
 
-    // Run orders query + revenue aggregation in parallel (1 roundtrip instead of 2!)
-    const [orders, revAgg] = await Promise.all([
+    // Run indexed orders query + cached table map + (optional) revenue aggregation in parallel!
+    const [rawOrders, tableMap, revAgg] = await Promise.all([
       cartModel
         .find(filter)
-        .populate({
-          path: "tableId",
-          select: "tableNumber areaName",
-          populate: {
-            path: "areaName",
-            select: "areaName",
-          },
-        })
+        .select("_id orderNumber orderType tableId items.name items.price items.quantity items._id subtotal gstAmount totalAmount paymentMethod status notes billPrinted createdAt updatedAt")
         .sort({ createdAt: -1 })
+        .limit(maxDocs)
         .lean(),
-      canViewFinances
+      getTableLookupMap(orgId),
+      canViewFinances && !cachedRev
         ? cartModel.aggregate([
             { $match: baseOrgFilter },
             {
@@ -1053,32 +1133,57 @@ async function getOrderHistory(req, res) {
               },
             },
           ])
-        : Promise.resolve([]),
+        : Promise.resolve(null),
     ]);
 
-    // Calculate total summary metrics in a single pass
-    const totalOrders = orders.length;
+    // Filter out empty draft orders & attach table info in-memory in O(N) (zero extra DB queries!)
+    const orders = [];
     let totalRevenueSum = 0;
     let activeCount = 0;
     let cancelledCount = 0;
 
-    for (const o of orders) {
+    for (const o of rawOrders) {
+      const hasItems = Array.isArray(o.items) && o.items.length > 0;
+      const isActive = o.status === "PENDING" || o.status === "ORDERED" || o.status === "PREPARING" || o.status === "READY";
+      if (!hasItems && o.status !== "CANCELLED" && !isActive) continue;
+
+      if (o.tableId) {
+        const mapped = tableMap.get(String(o.tableId));
+        if (mapped) {
+          o.tableId = mapped;
+        }
+      }
+
+      orders.push(o);
+
       if (o.status === "COMPLETED") {
         totalRevenueSum += Number(o.totalAmount) || 0;
       } else if (o.status === "CANCELLED") {
         cancelledCount++;
-      } else if (o.status === "PENDING" || o.status === "ORDERED" || o.status === "PREPARING" || o.status === "READY") {
+      } else if (isActive) {
         activeCount++;
       }
     }
 
+    const totalOrders = orders.length;
     const totalRevenue = canViewFinances ? totalRevenueSum : null;
-    const revRow = revAgg[0] || {};
-    const todayRevenue = canViewFinances ? Number(revRow.todayRevenue) || 0 : 0;
-    const yesterdayRevenue = canViewFinances ? Number(revRow.yesterdayRevenue) || 0 : 0;
-    const thisMonthRevenue = canViewFinances ? Number(revRow.thisMonthRevenue) || 0 : 0;
 
-    return res.status(200).json({
+    let revSummary = cachedRev;
+    if (canViewFinances && !revSummary) {
+      const revRow = Array.isArray(revAgg) && revAgg[0] ? revAgg[0] : {};
+      revSummary = {
+        todayRevenue: Number(revRow.todayRevenue) || 0,
+        yesterdayRevenue: Number(revRow.yesterdayRevenue) || 0,
+        thisMonthRevenue: Number(revRow.thisMonthRevenue) || 0,
+      };
+      appCache.set(revCacheKey, revSummary, 60 * 1000);
+    }
+
+    const todayRevenue = canViewFinances ? revSummary?.todayRevenue || 0 : 0;
+    const yesterdayRevenue = canViewFinances ? revSummary?.yesterdayRevenue || 0 : 0;
+    const thisMonthRevenue = canViewFinances ? revSummary?.thisMonthRevenue || 0 : 0;
+
+    const payload = {
       success: true,
       data: orders,
       summary: {
@@ -1091,7 +1196,12 @@ async function getOrderHistory(req, res) {
         yesterdayRevenue,
         thisMonthRevenue,
       },
-    });
+    };
+
+    appCache.set(cacheKey, payload, 45 * 1000); // 45s cache (invalidated immediately on any order mutation)
+    res.setHeader("X-Cache", "MISS");
+    res.setHeader("Cache-Control", "private, max-age=15, stale-while-revalidate=60");
+    return res.status(200).json(payload);
   } catch (error) {
     return res.status(500).json({
       success: false,
@@ -1203,6 +1313,20 @@ async function releaseTable(req, res) {
       });
     }
 
+    // Prevent releasing table without payment if a bill was already printed
+    const activeCarts = await cartModel.find({
+      tableId,
+      status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
+    });
+
+    if (activeCarts.some((c) => c.billPrinted)) {
+      return res.status(403).json({
+        success: false,
+        code: "BILL_LOCKED",
+        message: "Bill has already been printed for this table. Please settle payment to release the table.",
+      });
+    }
+
     const table = await tableModel
       .findOneAndUpdate(
         { _id: tableId },
@@ -1220,12 +1344,6 @@ async function releaseTable(req, res) {
         message: "Table not found",
       });
     }
-
-    // Complete or clear any active carts for this table
-    const activeCarts = await cartModel.find({
-      tableId,
-      status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
-    });
 
     const now = new Date();
     for (const c of activeCarts) {
@@ -1289,6 +1407,14 @@ async function cancelOrder(req, res) {
       return res.status(404).json({
         success: false,
         message: "Order not found or already settled/cancelled",
+      });
+    }
+
+    if (cart.billPrinted) {
+      return res.status(403).json({
+        success: false,
+        code: "BILL_LOCKED",
+        message: "Bill has already been printed. Order cannot be cancelled after printing the bill.",
       });
     }
 
@@ -1500,13 +1626,20 @@ async function getTakeawayOrders(req, res) {
       targetBranch = staffBranch;
     }
 
+    const cacheKey = `takeaway:${orgId ? String(orgId) : "ALL"}:${targetBranch ? String(targetBranch) : "ALL"}`;
+    const cachedTakeaway = appCache.get(cacheKey);
+    if (cachedTakeaway) {
+      res.setHeader("X-Cache", "HIT");
+      return res.status(200).json(cachedTakeaway);
+    }
+
     const filter = {
       orderType: "TAKEAWAY",
       ...(orgId ? { organization: orgId } : {}),
       ...(targetBranch ? { branchId: targetBranch } : {}),
     };
 
-    const orders = await cartModel.find(filter).sort({ createdAt: -1 }).limit(300).lean();
+    const orders = await cartModel.find(filter).sort({ createdAt: -1 }).limit(200).lean();
 
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
@@ -1518,7 +1651,7 @@ async function getTakeawayOrders(req, res) {
     const activeOrders = orders.filter((o) => ["ORDERED", "PREPARING", "READY"].includes(o.status));
     const readyOrders = orders.filter((o) => o.kitchenStatus === "READY" && o.status !== "COMPLETED");
 
-    return res.status(200).json({
+    const takeawayPayload = {
       success: true,
       data: orders,
       metrics: {
@@ -1527,6 +1660,81 @@ async function getTakeawayOrders(req, res) {
         activeCount: activeOrders.length,
         readyCount: readyOrders.length,
       },
+    };
+    appCache.set(cacheKey, takeawayPayload, 15 * 1000);
+    res.setHeader("X-Cache", "MISS");
+    return res.status(200).json(takeawayPayload);
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+}
+
+async function markBillPrinted(req, res) {
+  const { tableId, orderId } = req.body;
+
+  try {
+    if (!tableId && !orderId) {
+      return res.status(400).json({
+        success: false,
+        message: "tableId or orderId is required",
+      });
+    }
+
+    const query = orderId
+      ? { _id: orderId }
+      : {
+          tableId,
+          status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
+        };
+
+    const cart = await cartModel.findOne(query).sort({ createdAt: -1 });
+    if (!cart || !cart.items || cart.items.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Active order not found to bill",
+      });
+    }
+
+    cart.billPrinted = true;
+    if (!cart.billPrintedAt) {
+      cart.billPrintedAt = new Date();
+    }
+    if (cart.status === "PENDING") {
+      cart.status = "ORDERED";
+    }
+    if (!cart.orderNumber) {
+      cart.orderNumber = `#${cart._id.toString().slice(-4).toUpperCase()}`;
+    }
+
+    recalculateCart(cart);
+    await cart.save();
+
+    const targetTableId = tableId || cart.tableId;
+    if (targetTableId) {
+      await tableModel.updateOne(
+        { _id: targetTableId },
+        { $set: { availabilityStatus: "OCCUPIED" } }
+      );
+    }
+
+    invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
+
+    const branchIdStr = cart.branchId ? cart.branchId.toString() : null;
+    if (targetTableId) {
+      emitToBranch(branchIdStr, "table_updated", {
+        tableId: targetTableId,
+        availabilityStatus: "OCCUPIED",
+        billPrinted: true,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Bill marked as printed and locked against item removal",
+      data: cart,
     });
   } catch (error) {
     return res.status(500).json({
@@ -1547,6 +1755,7 @@ module.exports = {
   toggleGst,
   takeOrder,
   payOrder,
+  markBillPrinted,
   updateKitchenOrderStatus,
   releaseTable,
   cancelOrder,

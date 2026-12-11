@@ -109,6 +109,17 @@ const orderSchema = new mongoose.Schema(
       type: Date,
     },
 
+    billPrinted: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+
+    billPrintedAt: {
+      type: Date,
+      default: null,
+    },
+
     status: {
       type: String,
       enum: ["PENDING", "ORDERED", "PREPARING", "READY", "COMPLETED", "CANCELLED"],
@@ -176,6 +187,8 @@ const orderSchema = new mongoose.Schema(
 
 orderSchema.index({ organization: 1, status: 1 });
 orderSchema.index({ organization: 1, branchId: 1 });
+orderSchema.index({ organization: 1, createdAt: -1 });
+orderSchema.index({ organization: 1, branchId: 1, createdAt: -1 });
 orderSchema.index({ tableId: 1, status: 1, createdAt: -1 });
 orderSchema.index({ organization: 1, status: 1, createdAt: -1 });
 orderSchema.index({ organization: 1, branchId: 1, status: 1, createdAt: -1 });

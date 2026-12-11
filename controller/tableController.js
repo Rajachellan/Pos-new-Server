@@ -13,6 +13,8 @@ let lastStaleSweepAt = 0;
 function invalidateTableCache(orgId) {
   appCache.invalidatePrefix(orgId ? `tables:${String(orgId)}` : 'tables:');
   appCache.invalidatePrefix('tables:ALL');
+  appCache.invalidatePrefix(orgId ? `table_lookup:${String(orgId)}` : 'table_lookup:');
+  appCache.invalidatePrefix('table_lookup:ALL');
 }
 
 // Helper to sort tables naturally by table number (e.g. T1, T2, T3 ... T9, T10, T11, T12)
@@ -153,14 +155,15 @@ async function reconcileTableStatuses(tables) {
     // Run stale cleanup asynchronously every 5 min instead of blocking every GET
     triggerStaleOrderSweepInBackground(tableIds);
 
-    // Only PLACED orders that are active and not stale indicate real occupancy.
+    // Any active cart with items (including PENDING unsettled bills) occupies the table until settled or cancelled
     const activeCarts = await cartModel.find({
       tableId: { $in: tableIds },
-      status: { $in: ['ORDERED', 'PREPARING', 'READY'] },
+      status: { $in: ['PENDING', 'ORDERED', 'PREPARING', 'READY'] },
       'items.0': { $exists: true },
       createdAt: { $gte: twelveHoursAgo },
     })
-      .select('tableId status items kitchenStatus orderNumber subtotal gstAmount totalAmount createdAt')
+      .sort({ createdAt: -1 })
+      .select('tableId status items kitchenStatus orderNumber subtotal gstAmount totalAmount billPrinted billPrintedAt createdAt')
       .lean();
 
     const activeCartMap = new Map();
@@ -208,6 +211,8 @@ async function reconcileTableStatuses(tables) {
           gstAmount,
           totalAmount,
           status: activeCart.status,
+          billPrinted: Boolean(activeCart.billPrinted),
+          billPrintedAt: activeCart.billPrintedAt || null,
           createdAt: activeCart.createdAt,
         };
       } else {
