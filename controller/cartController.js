@@ -1389,7 +1389,8 @@ async function releaseTable(req, res) {
 async function cancelOrder(req, res) {
   try {
     const orderId = req.params.orderId || req.body.orderId;
-    const { tableId, reason = "Cancelled by user" } = req.body;
+    const { tableId, reason } = req.body;
+    const trimmedReason = typeof reason === "string" ? reason.trim() : "";
 
     let cart = null;
     if (orderId) {
@@ -1410,19 +1411,32 @@ async function cancelOrder(req, res) {
       });
     }
 
-    if (cart.billPrinted) {
+    if (cart.status === "COMPLETED") {
       return res.status(403).json({
         success: false,
-        code: "BILL_LOCKED",
-        message: "Bill has already been printed. Order cannot be cancelled after printing the bill.",
+        code: "ORDER_COMPLETED",
+        message: "Paid/completed orders cannot be cancelled.",
       });
     }
+
+    // Cancelling a printed bill is allowed ONLY with an explicit cancellation reason for audit trail
+    if (cart.billPrinted && trimmedReason.length < 3) {
+      return res.status(400).json({
+        success: false,
+        code: "CANCEL_REASON_REQUIRED",
+        message: "Please enter a valid cancellation reason (minimum 3 characters) to cancel a printed bill.",
+      });
+    }
+
+    const finalReason = trimmedReason || "Cancelled by user";
+    const actor = req.user?.name || req.user?.email || "Staff";
+    const auditPrefix = cart.billPrinted ? `Cancelled AFTER Bill Print (${actor})` : `Cancelled (${actor})`;
 
     const now = new Date();
     cart.status = "CANCELLED";
     cart.kitchenStatus = "SERVED";
     cart.cancelledAt = now;
-    cart.notes = (cart.notes ? cart.notes + " | " : "") + `Cancelled: ${reason}`;
+    cart.notes = (cart.notes ? cart.notes + " | " : "") + `${auditPrefix}: ${finalReason}`;
     await cart.save();
     invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
 
