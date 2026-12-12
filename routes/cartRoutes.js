@@ -18,6 +18,7 @@ const {
 	getPosStats,
 	releaseTable,
 	cancelOrder,
+	softDeleteOrder,
 	createTakeawayOrder,
 	getTakeawayOrders,
 }=require('../controller/cartController')
@@ -41,6 +42,8 @@ router.post('/tables/:tableId/release', optionalAuth, releaseTable)
 router.post('/tables/release/:tableId', optionalAuth, releaseTable)
 router.post('/cancel/order', optionalAuth, cancelOrder)
 router.post('/orders/:orderId/cancel', optionalAuth, cancelOrder)
+router.delete('/orders/:orderId', optionalAuth, softDeleteOrder)
+router.post('/orders/:orderId/delete', optionalAuth, softDeleteOrder)
 
 // Takeaway Routes
 router.post('/takeaway/create', optionalAuth, createTakeawayOrder)

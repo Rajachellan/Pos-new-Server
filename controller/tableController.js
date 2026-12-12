@@ -158,6 +158,7 @@ async function reconcileTableStatuses(tables) {
     // Any active cart with items (including PENDING unsettled bills) occupies the table until settled or cancelled
     const activeCarts = await cartModel.find({
       tableId: { $in: tableIds },
+      isDeleted: { $ne: true },
       status: { $in: ['PENDING', 'ORDERED', 'PREPARING', 'READY'] },
       'items.0': { $exists: true },
       createdAt: { $gte: twelveHoursAgo },

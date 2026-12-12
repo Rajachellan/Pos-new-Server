@@ -120,6 +120,28 @@ const orderSchema = new mongoose.Schema(
       default: null,
     },
 
+    isDeleted: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+
+    deletedAt: {
+      type: Date,
+      default: null,
+    },
+
+    deletedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+
+    deletedByName: {
+      type: String,
+      default: "",
+    },
+
     status: {
       type: String,
       enum: ["PENDING", "ORDERED", "PREPARING", "READY", "COMPLETED", "CANCELLED"],

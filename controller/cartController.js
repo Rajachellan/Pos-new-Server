@@ -91,6 +91,7 @@ async function addToCart(req, res) {
       }).lean(),
       cartModel.findOne({
         tableId,
+        isDeleted: { $ne: true },
         status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
       }).sort({ createdAt: -1 }),
     ]);
@@ -207,6 +208,7 @@ async function getCart(req, res) {
     const cart = await cartModel
       .findOne({
         tableId,
+        isDeleted: { $ne: true },
         status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
       })
       .sort({ createdAt: -1 })
@@ -279,6 +281,7 @@ async function getKitchenOrders(req, res) {
 
     // Query active kitchen orders (PENDING with items, ORDERED, PREPARING, READY)
     let query = {
+      isDeleted: { $ne: true },
       status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
       kitchenStatus: { $ne: "SERVED" },
       "items.0": { $exists: true },
@@ -1036,7 +1039,7 @@ async function getOrderHistory(req, res) {
     }
 
     // Index-friendly MongoDB filter (no top-level $or that kills index scans!)
-    const filter = {};
+    const filter = { isDeleted: { $ne: true } };
     if (orgId) {
       filter.organization = orgId;
     }
@@ -1076,7 +1079,7 @@ async function getOrderHistory(req, res) {
     const cachedRev = canViewFinances ? appCache.get(revCacheKey) : null;
 
     const mongoose = require("mongoose");
-    const baseOrgFilter = { status: "COMPLETED", createdAt: { $gte: minDate, $lte: endOfMonth } };
+    const baseOrgFilter = { isDeleted: { $ne: true }, status: "COMPLETED", createdAt: { $gte: minDate, $lte: endOfMonth } };
     if (orgId) {
       baseOrgFilter.organization = mongoose.Types.ObjectId.isValid(orgId)
         ? new mongoose.Types.ObjectId(orgId)
@@ -1230,6 +1233,7 @@ async function getPosStats(req, res) {
 
     // Only scan this month's orders + any currently active orders (never full historical table!)
     let query = {
+      isDeleted: { $ne: true },
       "items.0": { $exists: true },
       $or: [
         { createdAt: { $gte: startOfMonth } },
@@ -1648,6 +1652,7 @@ async function getTakeawayOrders(req, res) {
     }
 
     const filter = {
+      isDeleted: { $ne: true },
       orderType: "TAKEAWAY",
       ...(orgId ? { organization: orgId } : {}),
       ...(targetBranch ? { branchId: targetBranch } : {}),
@@ -1758,6 +1763,109 @@ async function markBillPrinted(req, res) {
   }
 }
 
+async function softDeleteOrder(req, res) {
+  try {
+    const isSuperAdmin = req.user?.systemRole === "SUPER_ADMIN";
+    const isOwnerOrAdmin =
+      req.user?.organizationRole === "OWNER" ||
+      req.user?.organizationRole === "ADMIN" ||
+      req.user?.role === "Admin";
+
+    if (!isSuperAdmin && !isOwnerOrAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: "Only admins are allowed to delete order history records.",
+      });
+    }
+
+    const orderId = req.params.orderId || req.body.orderId;
+    if (!orderId) {
+      return res.status(400).json({
+        success: false,
+        message: "orderId is required",
+      });
+    }
+
+    const filter = { _id: orderId };
+    if (!isSuperAdmin && req.user?.organizationId) {
+      filter.organization = req.user.organizationId;
+    }
+
+    const order = await cartModel.findOne(filter);
+    if (!order || order.isDeleted) {
+      return res.status(404).json({
+        success: false,
+        message: "Order not found or already deleted",
+      });
+    }
+
+    const wasActive = ["PENDING", "ORDERED", "PREPARING", "READY"].includes(order.status);
+
+    // Soft-delete: keep record intact in MongoDB for audit/DB archive, hide from UI & queries
+    order.isDeleted = true;
+    order.deletedAt = new Date();
+    order.deletedBy = req.user?.userId || req.user?._id || null;
+    order.deletedByName = req.user?.name || req.user?.email || "Admin";
+    await order.save();
+
+    // If the deleted order was actively occupying a table, free the table if no other active orders remain
+    if (wasActive && order.tableId) {
+      const remainingActive = await cartModel.exists({
+        tableId: order.tableId,
+        _id: { $ne: order._id },
+        isDeleted: { $ne: true },
+        status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
+        "items.0": { $exists: true },
+      });
+
+      if (!remainingActive) {
+        const freedTable = await tableModel
+          .findByIdAndUpdate(
+            order.tableId,
+            { $set: { availabilityStatus: "AVAILABLE" } },
+            { new: true }
+          )
+          .populate({
+            path: "areaName",
+            populate: { path: "branchName" },
+          });
+
+        const branchId =
+          freedTable?.areaName?.branchName?._id ||
+          freedTable?.areaName?.branchName ||
+          freedTable?.branch ||
+          order.branchId ||
+          req.user?.branch ||
+          null;
+
+        emitToBranch(branchId ? branchId.toString() : null, "table_updated", {
+          tableId: order.tableId,
+          availabilityStatus: "AVAILABLE",
+        });
+      }
+    }
+
+    invalidateOrderRelatedCaches(order.organization || req.user?.organizationId);
+
+    const branchIdStr = (order.branchId || req.user?.branch || "").toString() || null;
+    emitToBranch(branchIdStr, "order_updated", {
+      orderId: order._id,
+      isDeleted: true,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Order ${order.orderNumber || `#${order._id.toString().slice(-6).toUpperCase()}`} deleted from history`,
+      data: { _id: order._id, isDeleted: true },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+}
+
 module.exports = {
   addToCart,
   getCart,
@@ -1773,6 +1881,7 @@ module.exports = {
   updateKitchenOrderStatus,
   releaseTable,
   cancelOrder,
+  softDeleteOrder,
   createTakeawayOrder,
   getTakeawayOrders,
 };
