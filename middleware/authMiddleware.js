@@ -41,6 +41,7 @@ async function populateUserContext(decoded) {
   if (user.status !== 'ACTIVE') {
     const error = new Error('User account is not active');
     error.statusCode = 403;
+    error.code = 'ACCOUNT_SUSPENDED';
     throw error;
   }
 
@@ -63,6 +64,7 @@ async function populateUserContext(decoded) {
   if (needsOrgCheck && (!organization || organization.status !== 'ACTIVE')) {
     const error = new Error('Organization is inactive or suspended');
     error.statusCode = 403;
+    error.code = 'ORGANIZATION_SUSPENDED';
     throw error;
   }
 
@@ -181,7 +183,7 @@ async function authMiddleware(req, res, next) {
       return res.status(err.statusCode).json({
         success: false,
         message: err.message,
-        code: 'FORBIDDEN',
+        code: err.code || 'FORBIDDEN',
       });
     }
     if (err.name === 'TokenExpiredError') {
