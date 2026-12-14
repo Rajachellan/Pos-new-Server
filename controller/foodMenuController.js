@@ -127,8 +127,31 @@ async function getMenuFun(req, res) {
   }
 }
 
+function escapeRegex(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isAccountAdmin(user) {
+  if (!user) return false;
+  return Boolean(
+    user.isSuperAdmin ||
+      user.isAdmin ||
+      user.systemRole === 'SUPER_ADMIN' ||
+      user.organizationRole === 'OWNER' ||
+      user.organizationRole === 'ADMIN' ||
+      user.role === 'Admin' ||
+      user.role === 'Super-Admin'
+  );
+}
+
 // 3. Update Menu Item
 async function updateMenuFun(req, res) {
+  if (!isAccountAdmin(req.user)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Only account administrators can edit menu items',
+    });
+  }
   const { id } = req.params;
   const { category, name, price, description, imageUrl, isAvailable, foodType } = req.body;
   const orgId = req.organizationId || req.user.organizationId;
@@ -196,6 +219,12 @@ async function updateMenuFun(req, res) {
 
 // 4. Delete Menu Item
 async function deleteMenuFun(req, res) {
+  if (!isAccountAdmin(req.user)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Only account administrators can delete menu items',
+    });
+  }
   const { id } = req.params;
   const orgId = req.organizationId || req.user.organizationId;
 
@@ -368,48 +397,89 @@ async function addCategoryFun(req, res) {
   }
 }
 
-// 7. Delete Category (Tenant-Scoped)
+// 7. Delete Category (Tenant-Scoped, Admin-Only)
 async function deleteCategoryFun(req, res) {
-  const { id } = req.params;
+  if (!isAccountAdmin(req.user)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Only account administrators can delete categories',
+    });
+  }
+  const rawId = decodeURIComponent(req.params.id || '').trim();
   const orgId = req.organizationId || req.user.organizationId;
   const deleteDishes = req.query.deleteDishes === 'true' || req.body?.deleteDishes === true;
 
   try {
-    const isObjectId = Boolean(id.match(/^[0-9a-fA-F]{24}$/));
-    const filter = {
-      ...(orgId ? { organization: orgId } : {}),
-      $or: [{ _id: isObjectId ? id : null }, { name: id.toUpperCase().trim() }],
-    };
+    if (!rawId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Category identifier is required',
+      });
+    }
 
-    const deleted = await categoryModel.findOneAndDelete(filter);
-    const catName = deleted ? deleted.name : id.toUpperCase().trim();
+    const isObjectId = /^[0-9a-fA-F]{24}$/.test(rawId);
+    const orgScope = orgId ? { organization: orgId } : {};
+
+    const deleted = isObjectId
+      ? await categoryModel.findOneAndDelete({ ...orgScope, _id: rawId })
+      : await categoryModel.findOneAndDelete({
+          ...orgScope,
+          name: { $regex: new RegExp(`^${escapeRegex(rawId)}$`, 'i') },
+        });
+
+    const catName = (deleted ? deleted.name : rawId).toUpperCase().trim();
+    const catNameRegex = new RegExp(`^${escapeRegex(catName)}$`, 'i');
 
     let deletedItemsCount = 0;
+    let reassignedItemsCount = 0;
+
     if (deleteDishes) {
       const delRes = await menuModel.deleteMany({
-        ...(orgId ? { organization: orgId } : {}),
-        category: { $regex: new RegExp(`^${catName}$`, 'i') },
+        ...orgScope,
+        category: { $regex: catNameRegex },
       });
-      deletedItemsCount = delRes.deletedCount;
+      deletedItemsCount = delRes.deletedCount || 0;
+    } else {
+      // Reassign dishes to GENERAL so the deleted category doesn't reappear from distinct()
+      const moveRes = await menuModel.updateMany(
+        {
+          ...orgScope,
+          category: { $regex: catNameRegex },
+        },
+        { $set: { category: 'GENERAL' } }
+      );
+      reassignedItemsCount = moveRes.modifiedCount || 0;
+      if (reassignedItemsCount > 0 && orgId) {
+        await categoryModel.updateOne(
+          { organization: orgId, name: 'GENERAL' },
+          {
+            $setOnInsert: {
+              organization: orgId,
+              name: 'GENERAL',
+              createdBy: req.user?.userId || req.user?.id || null,
+            },
+          },
+          { upsert: true }
+        );
+      }
     }
 
     invalidateMenuCache(orgId);
 
-    try {
-      await logAudit({
-        req,
-        action: 'CATEGORY_DELETED',
-        module: 'food_menu',
-        targetId: deleted?._id || id,
-        description: `Category "${catName}" deleted. ${deletedItemsCount} dishes removed.`,
-      });
-    } catch (auditErr) {}
+    logAudit({
+      req,
+      action: 'CATEGORY_DELETED',
+      module: 'food_menu',
+      targetId: deleted?._id || rawId,
+      description: `Category "${catName}" deleted. ${deletedItemsCount} dishes removed, ${reassignedItemsCount} moved to GENERAL.`,
+    }).catch(() => {});
 
     return res.status(200).json({
       success: true,
       message: 'Category removed successfully',
       data: deleted,
       deletedDishesCount: deletedItemsCount,
+      reassignedDishesCount: reassignedItemsCount,
     });
   } catch (err) {
     return res.status(500).json({
@@ -419,9 +489,15 @@ async function deleteCategoryFun(req, res) {
   }
 }
 
-// 8. Update / Rename Category (Tenant-Scoped)
+// 8. Update / Rename Category (Tenant-Scoped, Admin-Only)
 async function updateCategoryFun(req, res) {
-  const { id } = req.params;
+  if (!isAccountAdmin(req.user)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Only account administrators can edit categories',
+    });
+  }
+  const rawId = decodeURIComponent(req.params.id || '').trim();
   const { name, description } = req.body;
   const orgId = req.organizationId || req.user.organizationId;
 
@@ -434,32 +510,54 @@ async function updateCategoryFun(req, res) {
     }
 
     const trimmedUpper = name.trim().toUpperCase();
-    const isObjectId = Boolean(id.match(/^[0-9a-fA-F]{24}$/));
+    const isObjectId = /^[0-9a-fA-F]{24}$/.test(rawId);
+    const orgScope = orgId ? { organization: orgId } : {};
 
-    const filter = {
-      ...(orgId ? { organization: orgId } : {}),
-      $or: [{ _id: isObjectId ? id : null }, { name: id.toUpperCase().trim() }],
-    };
+    const existingCat = isObjectId
+      ? await categoryModel.findOne({ ...orgScope, _id: rawId })
+      : await categoryModel.findOne({
+          ...orgScope,
+          name: { $regex: new RegExp(`^${escapeRegex(rawId)}$`, 'i') },
+        });
 
-    const existingCat = await categoryModel.findOne(filter);
-    const oldName = existingCat ? existingCat.name : id.toUpperCase().trim();
+    const oldName = (existingCat ? existingCat.name : rawId).toUpperCase().trim();
 
-    const updated = await categoryModel.findOneAndUpdate(
-      filter,
-      {
-        $set: {
-          name: trimmedUpper,
-          ...(description !== undefined ? { description: description.trim() } : {}),
-        },
-      },
-      { new: true, upsert: true }
-    );
+    // Check if another category with the target name already exists (merge safely if so)
+    const duplicateTarget = await categoryModel.findOne({
+      ...orgScope,
+      name: trimmedUpper,
+      ...(existingCat ? { _id: { $ne: existingCat._id } } : {}),
+    });
 
-    // Also update all dishes in food menu with the old category name!
+    let updated;
+    if (duplicateTarget) {
+      if (existingCat) {
+        await categoryModel.deleteOne({ _id: existingCat._id });
+      }
+      if (description !== undefined) {
+        duplicateTarget.description = description.trim();
+        await duplicateTarget.save();
+      }
+      updated = duplicateTarget;
+    } else if (existingCat) {
+      existingCat.name = trimmedUpper;
+      if (description !== undefined) existingCat.description = description.trim();
+      await existingCat.save();
+      updated = existingCat;
+    } else {
+      updated = await categoryModel.create({
+        ...(orgId ? { organization: orgId } : {}),
+        name: trimmedUpper,
+        description: description ? description.trim() : '',
+        createdBy: req.user?.userId || req.user?.id || null,
+      });
+    }
+
+    // Update all dishes belonging to the old category name (regex-escaped!)
     const menuUpdateRes = await menuModel.updateMany(
       {
-        ...(orgId ? { organization: orgId } : {}),
-        category: { $regex: new RegExp(`^${oldName}$`, 'i') },
+        ...orgScope,
+        category: { $regex: new RegExp(`^${escapeRegex(oldName)}$`, 'i') },
       },
       {
         $set: { category: trimmedUpper },
@@ -468,15 +566,13 @@ async function updateCategoryFun(req, res) {
 
     invalidateMenuCache(orgId);
 
-    try {
-      await logAudit({
-        req,
-        action: 'CATEGORY_UPDATED',
-        module: 'food_menu',
-        targetId: updated._id,
-        description: `Category "${oldName}" renamed to "${trimmedUpper}". ${menuUpdateRes.modifiedCount} dishes updated.`,
-      });
-    } catch (auditErr) {}
+    logAudit({
+      req,
+      action: 'CATEGORY_UPDATED',
+      module: 'food_menu',
+      targetId: updated._id,
+      description: `Category "${oldName}" renamed to "${trimmedUpper}". ${menuUpdateRes.modifiedCount} dishes updated.`,
+    }).catch(() => {});
 
     return res.status(200).json({
       success: true,
