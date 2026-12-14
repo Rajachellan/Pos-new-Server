@@ -7,6 +7,17 @@ const Branch = require('../model/branchSchema');
 const generateToken = require('../utils/generateToken');
 const { logAudit } = require('../utils/auditLogger');
 const { invalidateUserContextCache } = require('../middleware/authMiddleware');
+const { appCache } = require('../utils/cache');
+
+const USER_PROFILE_CACHE_TTL_MS = 3 * 60 * 1000;
+
+function invalidateUserProfileCache(userId) {
+  if (userId) {
+    appCache.delete(`user_profile:${String(userId)}`);
+  } else {
+    appCache.invalidatePrefix('user_profile:');
+  }
+}
 
 // 1. User Register (Tenant-Scoped with Petpooja Workflow)
 async function userRegister(req, res) {
@@ -261,9 +272,8 @@ async function userLogin(req, res) {
       });
     }
 
-    // Update lastLoginAt
-    user.lastLoginAt = new Date();
-    await user.save();
+    // Update lastLoginAt asynchronously (non-blocking for fast login response)
+    userModel.updateOne({ _id: user._id }, { $set: { lastLoginAt: new Date() } }).catch(() => {});
 
     // Generate JWT
     const token = generateToken(user);
@@ -318,14 +328,14 @@ async function userLogin(req, res) {
       }
     }
 
-    // Log audit
-    await logAudit({
+    // Log audit asynchronously (non-blocking)
+    logAudit({
       user: user._id,
       organization: user.organization ? user.organization._id : null,
       action: 'LOGIN',
       module: 'auth',
       description: `User "${user.name}" logged in successfully`,
-    });
+    }).catch(() => {});
 
     const isSuperAdmin = user.systemRole === 'SUPER_ADMIN';
     const isOwnerOrAdmin = user.organizationRole === 'OWNER' || user.organizationRole === 'ADMIN';
@@ -373,9 +383,23 @@ async function userLogin(req, res) {
   }
 }
 
-// 3. Get User Profile
+// 3. Get User Profile (Cached in RAM for sub-ms responses)
 async function getUserProfile(req, res) {
   try {
+    const cacheKey = `user_profile:${String(req.user.userId)}`;
+    const cachedProfile = appCache.get(cacheKey);
+    if (cachedProfile) {
+      res.setHeader('X-Cache', 'HIT');
+      res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
+      return res.status(200).json({
+        success: true,
+        data: {
+          ...cachedProfile,
+          permissions: req.user.permissions || cachedProfile.permissions || [],
+        },
+      });
+    }
+
     const user = await userModel.findById(req.user.userId)
       .select('-password')
       .populate('organization')
@@ -403,18 +427,23 @@ async function getUserProfile(req, res) {
     const isBranchLocked = isStaff && !!user.branch;
     const canViewFinances = isSuperAdmin || isOwnerOrAdmin;
 
+    const profileData = {
+      ...user,
+      isBranchLocked,
+      isAdmin: isSuperAdmin || isOwnerOrAdmin,
+      isManager,
+      isStaff,
+      canViewFinances,
+      permissions: req.user.permissions || [],
+    };
+
+    appCache.set(cacheKey, profileData, USER_PROFILE_CACHE_TTL_MS);
+
+    res.setHeader('X-Cache', 'MISS');
     res.setHeader('Cache-Control', 'private, max-age=30, stale-while-revalidate=120');
     return res.status(200).json({
       success: true,
-      data: {
-        ...user,
-        isBranchLocked,
-        isAdmin: isSuperAdmin || isOwnerOrAdmin,
-        isManager,
-        isStaff,
-        canViewFinances,
-        permissions: req.user.permissions || [],
-      },
+      data: profileData,
     });
   } catch (err) {
     return res.status(500).json({
@@ -546,14 +575,15 @@ async function updateUser(req, res) {
 
     await user.save();
     invalidateUserContextCache(user._id);
+    invalidateUserProfileCache(user._id);
 
-    await logAudit({
+    logAudit({
       req,
       action: 'USER_UPDATED',
       module: 'user',
       targetId: user._id,
       description: `User "${user.name}" updated`,
-    });
+    }).catch(() => {});
 
     return res.status(200).json({
       success: true,
@@ -609,14 +639,15 @@ async function deleteUser(req, res) {
     user.status = 'INACTIVE';
     await user.save();
     invalidateUserContextCache(user._id);
+    invalidateUserProfileCache(user._id);
 
-    await logAudit({
+    logAudit({
       req,
       action: 'USER_DEACTIVATED',
       module: 'user',
       targetId: user._id,
       description: `User "${user.name}" was deactivated`,
-    });
+    }).catch(() => {});
 
     return res.status(200).json({
       success: true,

@@ -1,6 +1,7 @@
 const menuModel = require('../model/foodMenuSchema');
 const categoryModel = require('../model/categorySchema');
 const { logAudit } = require('../utils/auditLogger');
+const { appCache } = require('../utils/cache');
 
 // High-Speed In-Memory Cache for Menus and Categories
 const menuCache = new Map();
@@ -8,6 +9,7 @@ const categoryCache = new Map();
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes TTL (invalidated immediately on writes)
 
 function invalidateMenuCache(orgId) {
+  appCache.invalidatePrefix('menu_item:');
   if (orgId) {
     menuCache.delete(String(orgId));
     categoryCache.delete(String(orgId));
@@ -61,13 +63,13 @@ async function addMenuFun(req, res) {
     await addMenu.save();
     invalidateMenuCache(orgId);
 
-    await logAudit({
+    logAudit({
       req,
       action: 'MENU_ITEM_CREATED',
       module: 'food_menu',
       targetId: addMenu._id,
       description: `Dish "${addMenu.name}" added to menu under "${addMenu.category}"`,
-    });
+    }).catch(() => {});
 
     return res.status(201).json({
       success: true,
@@ -171,13 +173,13 @@ async function updateMenuFun(req, res) {
     await item.save();
     invalidateMenuCache(orgId);
 
-    await logAudit({
+    logAudit({
       req,
       action: 'MENU_ITEM_UPDATED',
       module: 'food_menu',
       targetId: item._id,
       description: `Dish "${item.name}" updated`,
-    });
+    }).catch(() => {});
 
     return res.status(200).json({
       success: true,
@@ -212,13 +214,13 @@ async function deleteMenuFun(req, res) {
 
     invalidateMenuCache(orgId);
 
-    await logAudit({
+    logAudit({
       req,
       action: 'MENU_ITEM_DELETED',
       module: 'food_menu',
       targetId: id,
       description: `Dish "${item.name}" deleted from menu`,
-    });
+    }).catch(() => {});
 
     return res.status(200).json({
       success: true,

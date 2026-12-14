@@ -215,6 +215,10 @@ orderSchema.index({ tableId: 1, status: 1, createdAt: -1 });
 orderSchema.index({ organization: 1, status: 1, createdAt: -1 });
 orderSchema.index({ organization: 1, branchId: 1, status: 1, createdAt: -1 });
 orderSchema.index({ organization: 1, orderType: 1, createdAt: -1 });
+orderSchema.index({ organization: 1, isDeleted: 1, createdAt: -1 });
+orderSchema.index({ organization: 1, branchId: 1, isDeleted: 1, createdAt: -1 });
+orderSchema.index({ organization: 1, isDeleted: 1, status: 1, kitchenStatus: 1, createdAt: 1 });
+orderSchema.index({ tableId: 1, isDeleted: 1, status: 1, createdAt: -1 });
 orderSchema.index({ bookingId: 1, status: 1 });
 
 module.exports = mongoose.model("Orders", orderSchema);

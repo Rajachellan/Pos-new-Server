@@ -20,7 +20,7 @@ function invalidateOrderRelatedCaches(orgId) {
   appCache.invalidatePrefix("takeaway:ALL");
 }
 
-// Ultra-fast cached table->area lookup map (avoids 2 extra DB populate roundtrips on every Order History request!)
+// Ultra-fast cached table->area->branch lookup map (avoids nested DB populate roundtrips on History, Kitchen, and Cart!)
 async function getTableLookupMap(orgId) {
   const key = `table_lookup:${orgId ? String(orgId) : "ALL"}`;
   const cached = appCache.get(key);
@@ -29,8 +29,15 @@ async function getTableLookupMap(orgId) {
   const filter = orgId ? { organization: orgId } : {};
   const tables = await tableModel
     .find(filter)
-    .select("_id tableNumber areaName")
-    .populate("areaName", "areaName")
+    .select("_id tableNumber areaName availabilityStatus branch organization")
+    .populate({
+      path: "areaName",
+      select: "areaName branchName",
+      populate: {
+        path: "branchName",
+        select: "branchName branchCode address",
+      },
+    })
     .lean();
 
   const map = new Map();
@@ -38,11 +45,33 @@ async function getTableLookupMap(orgId) {
     map.set(t._id.toString(), {
       _id: t._id,
       tableNumber: t.tableNumber,
-      areaName: t.areaName ? { _id: t.areaName._id, areaName: t.areaName.areaName } : undefined,
+      availabilityStatus: t.availabilityStatus,
+      branch: t.branch,
+      organization: t.organization,
+      areaName: t.areaName
+        ? {
+            _id: t.areaName._id,
+            areaName: t.areaName.areaName,
+            branchName: t.areaName.branchName || undefined,
+          }
+        : undefined,
     });
   }
   appCache.set(key, map, 5 * 60 * 1000);
   return map;
+}
+
+// Cached single menu item lookup for blazing-fast +Add clicks on POS Menu
+async function getMenuItemFast(menuId) {
+  const key = `menu_item:${String(menuId)}`;
+  const cached = appCache.get(key);
+  if (cached) return cached;
+
+  const menu = await menuModel.findById(menuId).select("_id name price").lean();
+  if (menu) {
+    appCache.set(key, menu, 5 * 60 * 1000);
+  }
+  return menu;
 }
 
 function recalculateCart(cart) {
@@ -82,10 +111,10 @@ async function addToCart(req, res) {
       });
     }
 
-    // Fetch menu item, table, and existing cart in parallel (1 DB roundtrip instead of 3!)
+    // Fetch menu item (from RAM cache), table, and existing cart in parallel
     const [menu, table, existingCart] = await Promise.all([
-      !isManual ? menuModel.findById(menuId).select("_id name price").lean() : Promise.resolve(null),
-      tableModel.findById(tableId).select("_id organization branch areaName").populate({
+      !isManual ? getMenuItemFast(menuId) : Promise.resolve(null),
+      tableModel.findById(tableId).select("_id organization branch areaName availabilityStatus").populate({
         path: "areaName",
         select: "branchName",
       }).lean(),
@@ -173,12 +202,14 @@ async function addToCart(req, res) {
     recalculateCart(cart);
     await cart.save();
 
-    // Mark table OCCUPIED immediately once items are added so it shows as Unsettled with Settle button on Floors & Tables
-    if (tableId && cart.items.length > 0) {
-      await tableModel.updateOne(
-        { _id: tableId, availabilityStatus: { $ne: "OCCUPIED" } },
-        { $set: { availabilityStatus: "OCCUPIED" } }
-      );
+    // Mark table OCCUPIED immediately when transitioning from AVAILABLE (non-blocking when already OCCUPIED)
+    if (tableId && cart.items.length > 0 && table?.availabilityStatus !== "OCCUPIED") {
+      tableModel
+        .updateOne(
+          { _id: tableId, availabilityStatus: { $ne: "OCCUPIED" } },
+          { $set: { availabilityStatus: "OCCUPIED" } }
+        )
+        .catch(() => {});
       const branchIdStr = branchId ? branchId.toString() : null;
       emitToBranch(branchIdStr, "table_updated", {
         tableId,
@@ -203,20 +234,26 @@ async function addToCart(req, res) {
 
 async function getCart(req, res) {
   const { tableId } = req.params;
+  const orgId = req.user?.organizationId;
 
   try {
-    const cart = await cartModel
-      .findOne({
-        tableId,
-        isDeleted: { $ne: true },
-        status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
-      })
-      .sort({ createdAt: -1 })
-      .populate("tableId", "tableNumber areaName availabilityStatus branch")
-      .populate("items.menuId", "name category price")
-      .lean();
+    const [cart, tableMap] = await Promise.all([
+      cartModel
+        .findOne({
+          tableId,
+          isDeleted: { $ne: true },
+          status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
+        })
+        .sort({ createdAt: -1 })
+        .lean(),
+      getTableLookupMap(orgId),
+    ]);
 
     if (cart) {
+      const mappedTable = tableMap.get(String(cart.tableId));
+      if (mappedTable) {
+        cart.tableId = mappedTable;
+      }
       recalculateCart(cart);
     }
 
@@ -291,22 +328,25 @@ async function getKitchenOrders(req, res) {
       query.organization = req.user.organizationId;
     }
 
-    const orders = await cartModel
-      .find(query)
-      .populate({
-        path: "tableId",
-        select: "tableNumber areaName availabilityStatus branch",
-        populate: {
-          path: "areaName",
-          select: "areaName branchName",
-          populate: {
-            path: "branchName",
-            select: "branchName branchCode address",
-          },
-        },
-      })
-      .sort({ createdAt: 1 })
-      .lean();
+    const [rawOrders, tableMap] = await Promise.all([
+      cartModel
+        .find(query)
+        .select("_id orderNumber orderType tableId roomNumber customerName branchId items status kitchenStatus notes startedAt readyAt createdAt updatedAt")
+        .sort({ createdAt: 1 })
+        .lean(),
+      getTableLookupMap(req.user?.organizationId),
+    ]);
+
+    // Attach cached table->area->branch objects in memory (0 extra DB populates!)
+    const orders = rawOrders.map((order) => {
+      if (order.tableId) {
+        const mapped = tableMap.get(String(order.tableId));
+        if (mapped) {
+          order.tableId = mapped;
+        }
+      }
+      return order;
+    });
 
     // Multi-tenant branch filtering: direct branch, table branch, or fallback for organization orders
     const filteredOrders = orders.filter((order) => {
@@ -352,7 +392,7 @@ async function getKitchenOrders(req, res) {
       return order;
     });
 
-    appCache.set(cacheKey, formattedOrders, 4000); // 4s micro-cache (invalidated immediately on mutations)
+    appCache.set(cacheKey, formattedOrders, 10000); // 10s cache (invalidated immediately on mutations)
     res.setHeader("X-Cache", "MISS");
     return res.status(200).json({
       success: true,
