@@ -5,7 +5,38 @@ const branchModel = require("../model/branchSchema");
 const { emitToBranch } = require("../utils/socket");
 const { appCache } = require("../utils/cache");
 
-function invalidateOrderRelatedCaches(orgId) {
+const CART_CACHE_TTL_MS = 30 * 1000;
+
+function getCartCacheKey(orgId, tableId) {
+  return `cart:${orgId ? String(orgId) : "ALL"}:${String(tableId)}`;
+}
+
+function setCartCache(orgId, tableId, cartDoc) {
+  if (!tableId) return;
+  const plain = cartDoc && typeof cartDoc.toObject === "function" ? cartDoc.toObject() : cartDoc;
+  appCache.set(getCartCacheKey(orgId, tableId), plain, CART_CACHE_TTL_MS);
+}
+
+function clearCartCache(orgId, tableId) {
+  if (!tableId) return;
+  appCache.delete(getCartCacheKey(orgId, tableId));
+  appCache.delete(getCartCacheKey("ALL", tableId));
+}
+
+// Fast targeted invalidation for PENDING cart edits (keeps history, revenue, kitchen, and takeaway caches HOT!)
+function invalidateCartAndTableCaches(orgId, tableId) {
+  clearCartCache(orgId, tableId);
+  appCache.invalidatePrefix(orgId ? `tables:${String(orgId)}` : "tables:");
+  appCache.invalidatePrefix("tables:ALL");
+}
+
+function invalidateOrderRelatedCaches(orgId, tableId = null) {
+  if (tableId) {
+    clearCartCache(orgId, tableId);
+  } else {
+    appCache.invalidatePrefix(orgId ? `cart:${String(orgId)}` : "cart:");
+    appCache.invalidatePrefix("cart:ALL");
+  }
   appCache.invalidatePrefix(orgId ? `tables:${String(orgId)}` : "tables:");
   appCache.invalidatePrefix("tables:ALL");
   appCache.invalidatePrefix(orgId ? `kitchen:${String(orgId)}` : "kitchen:");
@@ -111,19 +142,21 @@ async function addToCart(req, res) {
       });
     }
 
-    // Fetch menu item (from RAM cache), table, and existing cart in parallel
-    const [menu, table, existingCart] = await Promise.all([
+    const reqOrgId = req.organizationId || req.user?.organizationId;
+
+    // Fetch menu item (RAM cache), table (RAM cache!), and existing cart in parallel — ONLY 1 DB query!
+    const [menu, tableMap, existingCart] = await Promise.all([
       !isManual ? getMenuItemFast(menuId) : Promise.resolve(null),
-      tableModel.findById(tableId).select("_id organization branch areaName availabilityStatus").populate({
-        path: "areaName",
-        select: "branchName",
-      }).lean(),
+      getTableLookupMap(reqOrgId),
       cartModel.findOne({
         tableId,
+        ...(reqOrgId ? { organization: reqOrgId } : {}),
         isDeleted: { $ne: true },
         status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
       }).sort({ createdAt: -1 }),
     ]);
+
+    const table = tableMap.get(String(tableId)) || null;
 
     if (!isManual && !menu) {
       return res.status(404).json({
@@ -202,8 +235,9 @@ async function addToCart(req, res) {
     recalculateCart(cart);
     await cart.save();
 
-    // Mark table OCCUPIED immediately when transitioning from AVAILABLE (non-blocking when already OCCUPIED)
+    // Mark table OCCUPIED immediately when transitioning from AVAILABLE (non-blocking)
     if (tableId && cart.items.length > 0 && table?.availabilityStatus !== "OCCUPIED") {
+      if (table) table.availabilityStatus = "OCCUPIED";
       tableModel
         .updateOne(
           { _id: tableId, availabilityStatus: { $ne: "OCCUPIED" } },
@@ -214,10 +248,16 @@ async function addToCart(req, res) {
       emitToBranch(branchIdStr, "table_updated", {
         tableId,
         availabilityStatus: "OCCUPIED",
-      });
+      }, orgId);
     }
 
-    invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
+    // Targeted cache update: keep history/revenue/takeaway caches hot while editing PENDING carts!
+    if (cart.status === "PENDING") {
+      invalidateCartAndTableCaches(cart.organization || reqOrgId, tableId);
+    } else {
+      invalidateOrderRelatedCaches(cart.organization || reqOrgId, tableId);
+    }
+    setCartCache(cart.organization || reqOrgId, tableId, cart);
 
     return res.status(200).json({
       success: true,
@@ -237,6 +277,26 @@ async function getCart(req, res) {
   const orgId = req.organizationId || req.user?.organizationId;
 
   try {
+    // Sub-millisecond RAM cache hit for active table cart!
+    const cacheKey = getCartCacheKey(orgId, tableId);
+    const cachedCart = appCache.get(cacheKey);
+    if (cachedCart !== undefined) {
+      res.setHeader("X-Cache", "HIT");
+      return res.status(200).json({
+        success: true,
+        data: cachedCart || {
+          tableId,
+          items: [],
+          subtotal: 0,
+          gstEnabled: true,
+          gstAmount: 0,
+          serviceCharge: 0,
+          totalAmount: 0,
+          status: "PENDING",
+        },
+      });
+    }
+
     const cartFilter = {
       tableId,
       isDeleted: { $ne: true },
@@ -260,6 +320,9 @@ async function getCart(req, res) {
       recalculateCart(cart);
     }
 
+    // Cache result in RAM (including null for empty tables so repeat clicks are instant)
+    appCache.set(cacheKey, cart || null, CART_CACHE_TTL_MS);
+
     // If no active items exist for this table, ensure table is marked AVAILABLE in background
     if (!cart || !cart.items || cart.items.length === 0) {
       tableModel
@@ -270,6 +333,7 @@ async function getCart(req, res) {
         .catch(() => {});
     }
 
+    res.setHeader("X-Cache", "MISS");
     return res.status(200).json({
       success: true,
       data: cart || {
@@ -562,24 +626,36 @@ async function updateItemQuantity(req, res) {
     }
 
     await cart.save();
-    invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
+    const cartOrgId = cart.organization || req.organizationId || req.user?.organizationId;
+    if (cart.status === "PENDING") {
+      invalidateCartAndTableCaches(cartOrgId, tableId);
+    } else {
+      invalidateOrderRelatedCaches(cartOrgId, tableId);
+    }
+    if (cart.items.length > 0) {
+      setCartCache(cartOrgId, tableId, cart);
+    } else {
+      clearCartCache(cartOrgId, tableId);
+    }
 
     const branchIdStr = cart.branchId ? cart.branchId.toString() : null;
 
     if (cart.items.length === 0) {
-      await tableModel.updateOne(
-        { _id: tableId },
-        { $set: { availabilityStatus: "AVAILABLE" } }
-      );
+      tableModel
+        .updateOne(
+          { _id: tableId },
+          { $set: { availabilityStatus: "AVAILABLE" } }
+        )
+        .catch(() => {});
       emitToBranch(branchIdStr, "table_updated", {
         tableId,
         availabilityStatus: "AVAILABLE",
-      });
+      }, cartOrgId);
       emitToBranch(branchIdStr, "order_updated", {
         orderId: cart._id,
         status: "CANCELLED",
         kitchenStatus: "SERVED",
-      });
+      }, cartOrgId);
     } else if (cart.status !== "PENDING") {
       emitToBranch(branchIdStr, "order_updated", {
         orderId: cart._id,
@@ -587,7 +663,7 @@ async function updateItemQuantity(req, res) {
         status: cart.status,
         kitchenStatus: cart.kitchenStatus,
         items: cart.items,
-      });
+      }, cartOrgId);
     }
 
     return res.status(200).json({
@@ -718,6 +794,7 @@ async function toggleGst(req, res) {
 
 async function takeOrder(req, res) {
   const { tableId } = req.body;
+  const reqOrgId = req.organizationId || req.user?.organizationId;
 
   try {
     if (!tableId) {
@@ -727,10 +804,16 @@ async function takeOrder(req, res) {
       });
     }
 
-    const cart = await cartModel.findOne({
-      tableId,
-      status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
-    }).sort({ createdAt: -1 });
+    // Run cart lookup and RAM table map lookup in parallel (1 DB read instead of 4!)
+    const [cart, tableMap] = await Promise.all([
+      cartModel.findOne({
+        tableId,
+        ...(reqOrgId ? { organization: reqOrgId } : {}),
+        isDeleted: { $ne: true },
+        status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
+      }).sort({ createdAt: -1 }),
+      getTableLookupMap(reqOrgId),
+    ]);
 
     if (!cart || cart.items.length === 0) {
       return res.status(400).json({
@@ -739,22 +822,9 @@ async function takeOrder(req, res) {
       });
     }
 
-    const table = await tableModel
-      .findOneAndUpdate(
-        {
-          _id: tableId,
-        },
-        {
-          $set: { availabilityStatus: "OCCUPIED" },
-        },
-        { new: true }
-      )
-      .populate({
-        path: "areaName",
-        populate: { path: "branchName" },
-      });
+    const table = tableMap.get(String(tableId)) || null;
 
-    // Determine branchId
+    // Determine branchId directly from RAM table cache
     const branchId =
       table?.areaName?.branchName?._id ||
       table?.areaName?.branchName ||
@@ -778,8 +848,23 @@ async function takeOrder(req, res) {
     });
 
     recalculateCart(cart);
-    await cart.save();
-    invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
+
+    // Save cart and mark table OCCUPIED in parallel (1 DB write roundtrip instead of 2!)
+    const writeOps = [cart.save()];
+    if (!table || table.availabilityStatus !== "OCCUPIED") {
+      if (table) table.availabilityStatus = "OCCUPIED";
+      writeOps.push(
+        tableModel.updateOne(
+          { _id: tableId, availabilityStatus: { $ne: "OCCUPIED" } },
+          { $set: { availabilityStatus: "OCCUPIED" } }
+        )
+      );
+    }
+    await Promise.all(writeOps);
+
+    const finalOrgId = cart.organization || reqOrgId;
+    invalidateOrderRelatedCaches(finalOrgId, tableId);
+    setCartCache(finalOrgId, tableId, cart);
 
     // Realtime Socket.IO emission to branch room
     const branchIdStr = branchId ? branchId.toString() : null;
@@ -802,13 +887,13 @@ async function takeOrder(req, res) {
       status: "ORDERED",
       kitchenStatus: "NEW",
       createdAt: cart.createdAt || new Date(),
-    });
+    }, finalOrgId);
 
     // Notify Table Grid of occupied status
     emitToBranch(branchIdStr, "table_updated", {
-      tableId: table?._id,
+      tableId: table?._id || tableId,
       availabilityStatus: "OCCUPIED",
-    });
+    }, finalOrgId);
 
     return res.status(200).json({
       success: true,
@@ -825,6 +910,7 @@ async function takeOrder(req, res) {
 
 async function payOrder(req, res) {
   const { tableId, orderId, paymentMethod = "CASH" } = req.body;
+  const reqOrgId = req.organizationId || req.user?.organizationId;
 
   try {
     if (!tableId && !orderId) {
@@ -834,33 +920,42 @@ async function payOrder(req, res) {
       });
     }
 
+    const orgScope = reqOrgId ? { organization: reqOrgId } : {};
     const query = orderId
-      ? { _id: orderId }
+      ? { _id: orderId, ...orgScope }
       : {
           tableId,
+          ...orgScope,
+          isDeleted: { $ne: true },
           status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
         };
 
-    const cart = await cartModel.findOne(query).sort({ createdAt: -1 });
+    const [cart, tableMap] = await Promise.all([
+      cartModel.findOne(query).sort({ createdAt: -1 }),
+      getTableLookupMap(reqOrgId),
+    ]);
 
     if (!cart) {
       // If order was already paid, ensure table is marked available and return success
       const completedQuery = orderId
-        ? { _id: orderId }
-        : { tableId, status: "COMPLETED" };
-      const alreadyPaidCart = await cartModel.findOne(completedQuery).sort({ updatedAt: -1 });
+        ? { _id: orderId, ...orgScope }
+        : { tableId, ...orgScope, status: "COMPLETED" };
+      const alreadyPaidCart = await cartModel.findOne(completedQuery).sort({ updatedAt: -1 }).lean();
 
       if (alreadyPaidCart) {
         const targetTId = tableId || alreadyPaidCart.tableId;
         if (targetTId) {
-          await tableModel.updateOne(
-            { _id: targetTId },
-            { $set: { availabilityStatus: "AVAILABLE" } }
-          );
-          emitToBranch(null, "table_updated", {
+          clearCartCache(reqOrgId, targetTId);
+          tableModel
+            .updateOne(
+              { _id: targetTId },
+              { $set: { availabilityStatus: "AVAILABLE" } }
+            )
+            .catch(() => {});
+          emitToBranch(alreadyPaidCart.branchId ? String(alreadyPaidCart.branchId) : null, "table_updated", {
             tableId: targetTId,
             availabilityStatus: "AVAILABLE",
-          });
+          }, reqOrgId);
         }
         return res.status(200).json({
           success: true,
@@ -880,49 +975,52 @@ async function payOrder(req, res) {
     cart.paymentMethod = paymentMethod.toUpperCase();
     cart.paidAt = new Date();
     recalculateCart(cart);
-    await cart.save();
-    invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
 
     const targetTableId = tableId || cart.tableId;
+    const table = targetTableId ? tableMap.get(String(targetTableId)) || null : null;
 
-    // Close any other open orders for this table
+    // Save completed cart and free table in ONE parallel DB roundtrip (instead of 5 sequential roundtrips!)
+    const parallelWrites = [cart.save()];
     if (targetTableId) {
-      await cartModel.updateMany(
-        {
-          tableId: targetTableId,
-          _id: { $ne: cart._id },
-          status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
-        },
-        {
-          $set: {
-            status: "COMPLETED",
-            kitchenStatus: "SERVED",
-            paidAt: new Date(),
-            paymentMethod: paymentMethod.toUpperCase(),
-          },
-        }
+      if (table) table.availabilityStatus = "AVAILABLE";
+      parallelWrites.push(
+        tableModel.updateOne(
+          { _id: targetTableId },
+          { $set: { availabilityStatus: "AVAILABLE" } }
+        )
       );
     }
+    await Promise.all(parallelWrites);
 
-    const table = await tableModel
-      .findOneAndUpdate(
-        {
-          _id: targetTableId,
-        },
-        {
-          $set: { availabilityStatus: "AVAILABLE" },
-        },
-        { new: true }
-      )
-      .populate({
-        path: "areaName",
-        populate: { path: "branchName" },
-      });
+    const finalOrgId = cart.organization || reqOrgId;
+    invalidateOrderRelatedCaches(finalOrgId, targetTableId);
+
+    // Close any stray open draft orders for this table asynchronously in background
+    if (targetTableId) {
+      cartModel
+        .updateMany(
+          {
+            tableId: targetTableId,
+            _id: { $ne: cart._id },
+            status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
+          },
+          {
+            $set: {
+              status: "COMPLETED",
+              kitchenStatus: "SERVED",
+              paidAt: new Date(),
+              paymentMethod: paymentMethod.toUpperCase(),
+            },
+          }
+        )
+        .catch(() => {});
+    }
 
     const branchId =
       cart.branchId ||
       table?.areaName?.branchName?._id ||
       table?.areaName?.branchName ||
+      table?.branch ||
       req.user?.branch ||
       null;
 
@@ -935,13 +1033,13 @@ async function payOrder(req, res) {
       status: "COMPLETED",
       kitchenStatus: "SERVED",
       paymentMethod: cart.paymentMethod,
-    });
+    }, finalOrgId);
 
-    if (table) {
+    if (targetTableId) {
       emitToBranch(branchIdStr, "table_updated", {
-        tableId: table._id,
+        tableId: targetTableId,
         availabilityStatus: "AVAILABLE",
-      });
+      }, finalOrgId);
     }
 
     return res.status(200).json({

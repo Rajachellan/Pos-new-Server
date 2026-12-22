@@ -11,8 +11,8 @@ async function dbConnect() {
         }
 
         await mongoose.connect(MONGO_URI, {
-            maxPoolSize: 20,
-            minPoolSize: 5,
+            maxPoolSize: 30,
+            minPoolSize: 8,
             serverSelectionTimeoutMS: 5000,
             socketTimeoutMS: 45000,
         })
