@@ -475,10 +475,13 @@ async function getKitchenOrders(req, res) {
 
 async function removeFromCart(req, res) {
   const { tableId, menuId, itemId } = req.body;
+  const reqOrgId = req.organizationId || req.user?.organizationId;
 
   try {
     const cart = await cartModel.findOne({
       tableId,
+      ...(reqOrgId ? { organization: reqOrgId } : {}),
+      isDeleted: { $ne: true },
       status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
     }).sort({ createdAt: -1 });
 
@@ -573,8 +576,11 @@ async function updateItemQuantity(req, res) {
       });
     }
 
+    const reqOrgId = req.organizationId || req.user?.organizationId;
     const cart = await cartModel.findOne({
       tableId,
+      ...(reqOrgId ? { organization: reqOrgId } : {}),
+      isDeleted: { $ne: true },
       status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
     }).sort({ createdAt: -1 });
 
@@ -746,6 +752,7 @@ async function cancelOrder(req, res) {
 
 async function toggleGst(req, res) {
   const { tableId, gstEnabled } = req.body;
+  const reqOrgId = req.organizationId || req.user?.organizationId;
 
   try {
     if (!tableId) {
@@ -757,6 +764,8 @@ async function toggleGst(req, res) {
 
     const cart = await cartModel.findOne({
       tableId,
+      ...(reqOrgId ? { organization: reqOrgId } : {}),
+      isDeleted: { $ne: true },
       status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
     }).sort({ createdAt: -1 });
 
@@ -778,6 +787,7 @@ async function toggleGst(req, res) {
     cart.gstEnabled = gstEnabled !== undefined ? Boolean(gstEnabled) : !cart.gstEnabled;
     recalculateCart(cart);
     await cart.save();
+    setCartCache(cart.organization || reqOrgId, tableId, cart);
 
     return res.status(200).json({
       success: true,
@@ -1068,8 +1078,13 @@ async function updateKitchenOrderStatus(req, res) {
       });
     }
 
+    const reqOrgId = req.organizationId || req.user?.organizationId;
     const order = await cartModel
-      .findById(id)
+      .findOne({
+        _id: id,
+        ...(reqOrgId ? { organization: reqOrgId } : {}),
+        isDeleted: { $ne: true },
+      })
       .populate({
         path: "tableId",
         select: "tableNumber areaName",
@@ -1168,7 +1183,8 @@ async function getOrderHistory(req, res) {
     }
 
     const canViewFinances = isSuperAdmin || isOwnerOrAdmin;
-    const maxDocs = Math.min(Math.max(parseInt(limit, 10) || 500, 1), 2000);
+    // Cap maximum bulk pull at 500 records per request to prevent mass data scraping
+    const maxDocs = Math.min(Math.max(parseInt(limit, 10) || 200, 1), 500);
 
     // Check high-speed server memory cache first (< 2ms!)
     const cacheKey = `history:${orgId ? String(orgId) : "ALL"}:${targetBranch ? String(targetBranch) : "ALL"}:${status || "ALL"}:${startDate || ""}:${endDate || ""}:${canViewFinances ? "fin" : "ops"}:${maxDocs}`;
@@ -1458,9 +1474,14 @@ async function releaseTable(req, res) {
       });
     }
 
+    const reqOrgId = req.organizationId || req.user?.organizationId;
+    const orgScope = reqOrgId ? { organization: reqOrgId } : {};
+
     // Prevent releasing table without payment if a bill was already printed
     const activeCarts = await cartModel.find({
       tableId,
+      ...orgScope,
+      isDeleted: { $ne: true },
       status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
     });
 
@@ -1474,7 +1495,7 @@ async function releaseTable(req, res) {
 
     const table = await tableModel
       .findOneAndUpdate(
-        { _id: tableId },
+        { _id: tableId, ...orgScope },
         { $set: { availabilityStatus: "AVAILABLE" } },
         { new: true }
       )
@@ -1846,10 +1867,14 @@ async function markBillPrinted(req, res) {
       });
     }
 
+    const reqOrgId = req.organizationId || req.user?.organizationId;
+    const orgScope = reqOrgId ? { organization: reqOrgId } : {};
     const query = orderId
-      ? { _id: orderId }
+      ? { _id: orderId, ...orgScope }
       : {
           tableId,
+          ...orgScope,
+          isDeleted: { $ne: true },
           status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
         };
 
@@ -1873,17 +1898,22 @@ async function markBillPrinted(req, res) {
     }
 
     recalculateCart(cart);
-    await cart.save();
-
     const targetTableId = tableId || cart.tableId;
+
+    const billWriteOps = [cart.save()];
     if (targetTableId) {
-      await tableModel.updateOne(
-        { _id: targetTableId },
-        { $set: { availabilityStatus: "OCCUPIED" } }
+      billWriteOps.push(
+        tableModel.updateOne(
+          { _id: targetTableId, ...orgScope },
+          { $set: { availabilityStatus: "OCCUPIED" } }
+        )
       );
     }
+    await Promise.all(billWriteOps);
 
-    invalidateOrderRelatedCaches(cart.organization || req.user?.organizationId);
+    const finalOrgId = cart.organization || reqOrgId;
+    invalidateOrderRelatedCaches(finalOrgId, targetTableId);
+    setCartCache(finalOrgId, targetTableId, cart);
 
     const branchIdStr = cart.branchId ? cart.branchId.toString() : null;
     if (targetTableId) {

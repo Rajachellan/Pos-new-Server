@@ -8,6 +8,8 @@ const {
   securityHeadersMiddleware,
   sanitizeInputsMiddleware,
   antiScraperMiddleware,
+  intrusionGuardMiddleware,
+  originGuardMiddleware,
   generalApiRateLimiter,
   isOriginAllowed,
 } = require('./middleware/securityMiddleware');
@@ -49,7 +51,7 @@ const portNumber = process.env.PORT || 8002;
 const dbConnect = require('./config/db');
 dbConnect();
 
-// Block crawlers & scrapers from indexing API endpoints
+// Block crawlers & AI scrapers from indexing API endpoints
 app.get('/robots.txt', (req, res) => {
   res.type('text/plain').send('User-agent: *\nDisallow: /\n');
 });
@@ -62,8 +64,8 @@ app.get('/', (req, res) => {
   res.status(200).send('POS Server API is running');
 });
 
-// Apply anti-scraper & sliding-window rate limiting to all /api endpoints
-app.use('/api', antiScraperMiddleware, generalApiRateLimiter);
+// Apply intrusion auto-ban, strict origin check, anti-AI-scraper guard, and rate limiting to all /api endpoints
+app.use('/api', intrusionGuardMiddleware, originGuardMiddleware, antiScraperMiddleware, generalApiRateLimiter);
 
 const userRoute=require('./routes/userRoutes')
 app.use('/api',userRoute)
@@ -110,6 +112,18 @@ app.use('/uploads', express.static(path.join(__dirname, 'public/uploads'), { max
 const uploadRoute = require('./routes/uploadRoutes');
 app.use('/api', uploadRoute);
 
+
+// Global error handler — never expose internal stack traces or CORS internals in production
+app.use((err, req, res, next) => {
+  if (err && err.message === 'Not allowed by CORS') {
+    return res.status(403).json({ success: false, message: 'Origin not allowed', code: 'CORS_DENIED' });
+  }
+  console.error('[Server Error]', err?.message || err);
+  return res.status(err?.statusCode || 500).json({
+    success: false,
+    message: process.env.NODE_ENV === 'production' ? 'Internal server error' : (err?.message || 'Internal server error'),
+  });
+});
 
 const http = require('http')
 const server = http.createServer(app)

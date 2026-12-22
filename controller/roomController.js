@@ -135,7 +135,11 @@ async function checkInGuest(req, res) {
       });
     }
 
-    const room = await Room.findById(roomId);
+    const orgId = req.organizationId || req.user?.organizationId;
+    const room = await Room.findOne({
+      _id: roomId,
+      ...(orgId ? { organization: orgId } : {}),
+    });
     if (!room) {
       return res.status(404).json({ success: false, message: 'Room not found' });
     }
@@ -184,7 +188,11 @@ async function checkOutGuest(req, res) {
   const { paymentMethod = 'CASH' } = req.body;
 
   try {
-    const booking = await RoomBooking.findById(bookingId).populate('room');
+    const orgId = req.organizationId || req.user?.organizationId;
+    const booking = await RoomBooking.findOne({
+      _id: bookingId,
+      ...(orgId ? { organization: orgId } : {}),
+    }).populate('room');
     if (!booking) {
       return res.status(404).json({ success: false, message: 'Booking not found' });
     }

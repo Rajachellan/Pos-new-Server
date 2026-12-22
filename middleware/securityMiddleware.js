@@ -7,6 +7,7 @@
  */
 
 const KNOWN_BAD_BOT_PATTERNS = [
+  // Vulnerability scanners & attack tools
   /sqlmap/i,
   /nikto/i,
   /nmap/i,
@@ -26,7 +27,136 @@ const KNOWN_BAD_BOT_PATTERNS = [
   /python-urllib/i,
   /libwww-perl/i,
   /wget/i,
+  // AI crawlers, LLM scrapers & automated headless browser scrapers
+  /GPTBot/i,
+  /ChatGPT-User/i,
+  /OAI-SearchBot/i,
+  /ClaudeBot/i,
+  /Claude-Web/i,
+  /anthropic-ai/i,
+  /PerplexityBot/i,
+  /Perplexity-User/i,
+  /Google-Extended/i,
+  /CCBot/i,
+  /Bytespider/i,
+  /Amazonbot/i,
+  /Meta-ExternalAgent/i,
+  /FacebookBot/i,
+  /Applebot-Extended/i,
+  /Diffbot/i,
+  /Cohere-ai/i,
+  /YouBot/i,
+  /HeadlessChrome/i,
+  /PhantomJS/i,
+  /Playwright/i,
+  /Puppeteer/i,
+  /Selenium/i,
+  /WebDriver/i,
+  /Cypress/i,
 ];
+
+// Progressive Intrusion Auto-Ban Store (blocks IPs that repeatedly probe 401/403/429)
+const INTRUSION_WINDOW_MS = 5 * 60 * 1000;
+const INTRUSION_THRESHOLD = 25;
+const INTRUSION_BAN_MS = 15 * 60 * 1000;
+const intrusionTracker = new Map();
+
+const intrusionCleanup = setInterval(() => {
+  const now = Date.now();
+  for (const [ip, rec] of intrusionTracker.entries()) {
+    if (now > rec.bannedUntil && now > rec.windowEnd) {
+      intrusionTracker.delete(ip);
+    }
+  }
+}, 5 * 60 * 1000);
+if (intrusionCleanup.unref) intrusionCleanup.unref();
+
+function recordSecurityViolation(ip) {
+  if (!ip || ip === '127.0.0.1' || ip === '::1') return;
+  const now = Date.now();
+  let rec = intrusionTracker.get(ip);
+  if (!rec || now > rec.windowEnd) {
+    if (intrusionTracker.size > 20000) intrusionTracker.clear();
+    rec = { count: 1, windowEnd: now + INTRUSION_WINDOW_MS, bannedUntil: 0 };
+    intrusionTracker.set(ip, rec);
+  } else {
+    rec.count += 1;
+    if (rec.count >= INTRUSION_THRESHOLD && now > rec.bannedUntil) {
+      rec.bannedUntil = now + INTRUSION_BAN_MS;
+      console.warn(`[SECURITY] Auto-blocked IP ${ip} for 15 minutes after ${rec.count} suspicious probes.`);
+    }
+  }
+}
+
+/**
+ * Progressive Intrusion & Auto-Ban Middleware
+ * Blocks IPs that repeatedly hit 401 / 403 / 429 (brute-force, AI agent scraping, endpoint probing)
+ */
+function intrusionGuardMiddleware(req, res, next) {
+  if (req.method === 'OPTIONS') return next();
+  const ip = getClientIp(req);
+  const rec = intrusionTracker.get(ip);
+  if (rec && Date.now() < rec.bannedUntil) {
+    const retrySec = Math.max(1, Math.ceil((rec.bannedUntil - Date.now()) / 1000));
+    res.setHeader('Retry-After', String(retrySec));
+    return res.status(429).json({
+      success: false,
+      message: 'Access temporarily blocked due to repeated unauthorized requests.',
+      code: 'IP_TEMP_BLOCKED',
+    });
+  }
+
+  // Default private non-cacheable API responses so CDN/proxies NEVER cache sensitive JSON
+  res.setHeader('Cache-Control', 'no-store, private');
+
+  res.on('finish', () => {
+    if (res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 429) {
+      recordSecurityViolation(ip);
+    }
+  });
+  next();
+}
+
+/**
+ * Strict Origin & Referer Guard for Browser Requests on /api/*
+ * Blocks cross-site scraping/CSRF from untrusted origins even before auth executes
+ */
+function originGuardMiddleware(req, res, next) {
+  if (req.method === 'OPTIONS') return next();
+  // Public image media proxy is safe to load in <img> tags
+  if (req.path.startsWith('/media/')) return next();
+
+  const origin = req.headers.origin;
+  if (origin && !isOriginAllowed(origin)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Untrusted origin blocked',
+      code: 'FORBIDDEN_ORIGIN',
+    });
+  }
+
+  const referer = req.headers.referer;
+  if (!origin && referer) {
+    try {
+      const refOrigin = new URL(referer).origin;
+      if (!isOriginAllowed(refOrigin)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Untrusted referer blocked',
+          code: 'FORBIDDEN_ORIGIN',
+        });
+      }
+    } catch {
+      return res.status(403).json({
+        success: false,
+        message: 'Invalid referer header',
+        code: 'FORBIDDEN_ORIGIN',
+      });
+    }
+  }
+
+  next();
+}
 
 function getClientIp(req) {
   const cfIp = req.headers['cf-connecting-ip'];
@@ -263,6 +393,8 @@ module.exports = {
   securityHeadersMiddleware,
   sanitizeInputsMiddleware,
   antiScraperMiddleware,
+  intrusionGuardMiddleware,
+  originGuardMiddleware,
   createRateLimiter,
   generalApiRateLimiter,
   loginRateLimiter,
