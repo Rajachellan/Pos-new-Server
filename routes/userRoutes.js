@@ -15,10 +15,11 @@ const {
 const authMiddleware = require('../middleware/authMiddleware');
 const organizationMiddleware = require('../middleware/organizationMiddleware');
 const { requirePermission } = require('../middleware/permissionMiddleware');
+const { loginRateLimiter, sensitiveReadRateLimiter } = require('../middleware/securityMiddleware');
 
-// Public authentication
-router.post('/user/login', userLogin);
-router.post('/auth/login', userLogin);
+// Public authentication (strictly brute-force rate limited)
+router.post('/user/login', loginRateLimiter, userLogin);
+router.post('/auth/login', loginRateLimiter, userLogin);
 
 // Current user profile & password management
 router.get('/user/get', authMiddleware, getUserProfile);
@@ -41,6 +42,7 @@ router.get(
   authMiddleware,
   organizationMiddleware,
   requirePermission('user.view'),
+  sensitiveReadRateLimiter,
   listOrganizationUsers
 );
 

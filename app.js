@@ -1,53 +1,23 @@
 require('dotenv').config();
 
-const express=require('express')
-
-const app=express()
-
-const cors=require('cors')
-
-const allowedOrigins = [
-  'https://hotel.rankanalytics.in',
-  'http://hotel.rankanalytics.in',
-  'https://aphiotel.rankanalytics.in',
-  'https://apihotel.rankanalytics.in',
-  'http://localhost:3000',
-  'http://localhost:8000',
-  'http://localhost:8001',
-  'http://localhost:8002'
-];
-
-if (process.env.CLIENT_URL) {
-  const cleanUrl = process.env.CLIENT_URL.replace(/\/$/, '');
-  if (!allowedOrigins.includes(cleanUrl)) {
-    allowedOrigins.push(cleanUrl);
-  }
-}
+const express = require('express');
+const app = express();
+const cors = require('cors');
+const compressionMiddleware = require('./middleware/compressionMiddleware');
+const {
+  securityHeadersMiddleware,
+  sanitizeInputsMiddleware,
+  antiScraperMiddleware,
+  generalApiRateLimiter,
+  isOriginAllowed,
+} = require('./middleware/securityMiddleware');
 
 const corsOptions = {
   origin: function (origin, callback) {
-    // Allow non-browser clients (curl, mobile, server-side, docker healthchecks)
-    if (!origin) return callback(null, true);
-
-    if (allowedOrigins.indexOf(origin) !== -1) {
+    if (isOriginAllowed(origin)) {
       return callback(null, true);
     }
-
-    try {
-      const parsed = new URL(origin);
-      if (
-        parsed.hostname === 'rankanalytics.in' ||
-        parsed.hostname.endsWith('.rankanalytics.in') ||
-        parsed.hostname.endsWith('.vercel.app') ||
-        parsed.hostname === 'localhost' ||
-        parsed.hostname === '127.0.0.1'
-      ) {
-        return callback(null, true);
-      }
-    } catch (e) {}
-
-    // Allow and reflect back origin to prevent unexpected CORS blocks in staging/previews
-    return callback(null, true);
+    return callback(new Error('Not allowed by CORS'));
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -58,32 +28,42 @@ const corsOptions = {
     'x-branch-id',
     'Accept',
     'Origin',
-    'X-Requested-With'
+    'X-Requested-With',
   ],
   exposedHeaders: ['Authorization', 'x-organization-id', 'x-branch-id'],
-  maxAge: 86400 // Cache CORS preflight responses for 24 hours to avoid extra OPTIONS roundtrips
+  maxAge: 86400, // Cache CORS preflight responses for 24 hours to avoid extra OPTIONS roundtrips
 };
 
-const compressionMiddleware = require('./middleware/compressionMiddleware');
-
+app.set('trust proxy', 1);
 app.disable('x-powered-by');
+app.use(securityHeadersMiddleware);
 app.use(cors(corsOptions));
 app.use(compressionMiddleware);
 
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: false, limit: '1mb' }));
+app.use(sanitizeInputsMiddleware);
 
-const portNumber=process.env.PORT || 8002
+const portNumber = process.env.PORT || 8002;
 
-const dbConnect=require('./config/db')
-dbConnect()
+const dbConnect = require('./config/db');
+dbConnect();
+
+// Block crawlers & scrapers from indexing API endpoints
+app.get('/robots.txt', (req, res) => {
+  res.type('text/plain').send('User-agent: *\nDisallow: /\n');
+});
 
 // Health check endpoint for Docker / Coolify
 app.get('/health', (req, res) => {
-    res.status(200).json({ status: 'ok', uptime: process.uptime(), timestamp: new Date().toISOString() });
+  res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 app.get('/', (req, res) => {
-    res.status(200).send('POS Server API is running');
+  res.status(200).send('POS Server API is running');
 });
+
+// Apply anti-scraper & sliding-window rate limiting to all /api endpoints
+app.use('/api', antiScraperMiddleware, generalApiRateLimiter);
 
 const userRoute=require('./routes/userRoutes')
 app.use('/api',userRoute)

@@ -23,10 +23,14 @@ function generateToken(user) {
     branch: user.branch || null,
   };
 
-  const secret = process.env.JWT_SECRET_KEY || 'antigravity_pos_jwt_secret_key_2025';
-  const expiresIn = process.env.JWT_EXPIRES_IN || '30d';
+  const secret = process.env.JWT_SECRET_KEY;
+  if (!secret && process.env.NODE_ENV === 'production') {
+    throw new Error('FATAL: JWT_SECRET_KEY environment variable is required in production');
+  }
+  const effectiveSecret = secret || 'antigravity_pos_jwt_secret_key_2025';
+  const expiresIn = process.env.JWT_EXPIRES_IN || '12h';
 
-  return jwt.sign(payload, secret, { expiresIn });
+  return jwt.sign(payload, effectiveSecret, { expiresIn });
 }
 
 module.exports = generateToken;

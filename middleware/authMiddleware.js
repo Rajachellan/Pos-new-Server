@@ -150,6 +150,15 @@ async function populateUserContext(decoded) {
   return userContext;
 }
 
+function getJwtSecret() {
+  const secret = process.env.JWT_SECRET_KEY;
+  if (secret && secret.trim()) return secret.trim();
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('FATAL: JWT_SECRET_KEY environment variable is required in production');
+  }
+  return 'antigravity_pos_jwt_secret_key_2025';
+}
+
 async function authMiddleware(req, res, next) {
   const authHeader = req.headers.authorization;
 
@@ -162,7 +171,7 @@ async function authMiddleware(req, res, next) {
   }
 
   const token = authHeader.split(' ')[1];
-  const secret = process.env.JWT_SECRET_KEY || 'antigravity_pos_jwt_secret_key_2025';
+  const secret = getJwtSecret();
 
   try {
     const decoded = jwt.verify(token, secret);
@@ -213,7 +222,7 @@ async function optionalAuth(req, res, next) {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.split(' ')[1];
-    const secret = process.env.JWT_SECRET_KEY || 'antigravity_pos_jwt_secret_key_2025';
+    const secret = getJwtSecret();
     try {
       const decoded = jwt.verify(token, secret);
       const userContext = await populateUserContext(decoded);

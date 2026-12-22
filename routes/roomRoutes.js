@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 
-const { optionalAuth } = require('../middleware/authMiddleware');
+const authMiddleware = require('../middleware/authMiddleware');
 const organizationMiddleware = require('../middleware/organizationMiddleware');
 const {
   getRooms,
@@ -11,10 +11,10 @@ const {
   getRoomHistory,
 } = require('../controller/roomController');
 
-router.get('/rooms', optionalAuth, organizationMiddleware, getRooms);
-router.post('/rooms', optionalAuth, organizationMiddleware, createRoom);
-router.post('/rooms/:roomId/check-in', optionalAuth, organizationMiddleware, checkInGuest);
-router.post('/rooms/bookings/:bookingId/check-out', optionalAuth, organizationMiddleware, checkOutGuest);
-router.get('/rooms/history', optionalAuth, organizationMiddleware, getRoomHistory);
+router.get('/rooms', authMiddleware, organizationMiddleware, getRooms);
+router.post('/rooms', authMiddleware, organizationMiddleware, createRoom);
+router.post('/rooms/:roomId/check-in', authMiddleware, organizationMiddleware, checkInGuest);
+router.post('/rooms/bookings/:bookingId/check-out', authMiddleware, organizationMiddleware, checkOutGuest);
+router.get('/rooms/history', authMiddleware, organizationMiddleware, getRoomHistory);
 
 module.exports = router;

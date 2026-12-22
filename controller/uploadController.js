@@ -7,13 +7,28 @@ const { uploadToR2, getObjectFromR2, isR2Configured } = require('../utils/r2Stor
 const storage = multer.memoryStorage();
 
 const fileFilter = (req, file, cb) => {
-  const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml', 'image/gif'];
+  // SVG intentionally excluded to prevent stored XSS
+  const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
   if (allowedTypes.includes(file.mimetype)) {
     cb(null, true);
   } else {
-    cb(new Error('Only image files (JPEG, PNG, WEBP, SVG, GIF) are allowed'), false);
+    cb(new Error('Only safe raster image files (JPEG, PNG, WEBP, GIF) are allowed'), false);
   }
 };
+
+const SAFE_FOLDER_REGEX = /^[a-zA-Z0-9_-]{1,32}$/;
+
+function sanitizeMediaKey(rawKey) {
+  const normalized = String(rawKey || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized || normalized.includes('\0') || normalized.includes('..')) {
+    return null;
+  }
+  // Allow only safe alphanumeric/dash/underscore/dot/slash media keys
+  if (!/^[a-zA-Z0-9._/-]+$/.test(normalized)) {
+    return null;
+  }
+  return normalized;
+}
 
 const upload = multer({
   storage,
@@ -34,7 +49,8 @@ async function uploadImageHandler(req, res) {
       });
     }
 
-    const folder = req.body.folder || req.query.folder || 'general';
+    const rawFolder = String(req.body.folder || req.query.folder || 'general').trim();
+    const folder = SAFE_FOLDER_REGEX.test(rawFolder) ? rawFolder : 'general';
 
     // Construct server base URL for public/proxy links
     const protocol = req.protocol;
@@ -77,13 +93,16 @@ async function streamR2MediaHandler(req, res) {
       rawKey = req.params[0];
     }
 
-    if (!rawKey) {
-      return res.status(400).send('Object key required');
+    const safeKey = sanitizeMediaKey(rawKey);
+    if (!safeKey) {
+      return res.status(400).send('Invalid media key');
     }
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
 
     if (isR2Configured()) {
       try {
-        const s3Response = await getObjectFromR2(rawKey);
+        const s3Response = await getObjectFromR2(safeKey);
         if (!s3Response || !s3Response.Body) {
           return res.status(404).send('Image not found in R2');
         }
@@ -105,9 +124,13 @@ async function streamR2MediaHandler(req, res) {
       }
     }
 
-    // Fallback: check local disk
-    const localPath = path.join(__dirname, '..', 'public', 'uploads', rawKey);
-    if (fs.existsSync(localPath)) {
+    // Fallback: strictly jailed to public/uploads (blocks path traversal like ../../.env)
+    const uploadsRoot = path.resolve(__dirname, '..', 'public', 'uploads');
+    const localPath = path.resolve(uploadsRoot, safeKey);
+    if (!localPath.startsWith(uploadsRoot + path.sep)) {
+      return res.status(403).send('Access denied');
+    }
+    if (fs.existsSync(localPath) && fs.statSync(localPath).isFile()) {
       return res.sendFile(localPath);
     }
 
@@ -118,13 +141,14 @@ async function streamR2MediaHandler(req, res) {
   }
 }
 
-// Handler for checking R2 storage configuration status
+// Handler for checking R2 storage configuration status (Admin-only, no bucket details leaked)
 async function getStorageStatusHandler(req, res) {
+  if (!req.user?.isAdmin && !req.user?.isSuperAdmin) {
+    return res.status(403).json({ success: false, message: 'Admin access required' });
+  }
   return res.status(200).json({
     success: true,
     r2Configured: isR2Configured(),
-    bucket: process.env.R2_BUCKET_NAME || null,
-    publicUrl: process.env.R2_PUBLIC_URL || null,
   });
 }
 

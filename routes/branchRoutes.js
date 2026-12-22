@@ -30,11 +30,10 @@ router.get(
   getBranch
 );
 
-const { optionalAuth } = require('../middleware/authMiddleware');
-
 router.get(
   '/get/branch/role',
-  optionalAuth,
+  authMiddleware,
+  organizationMiddleware,
   getBranchByRole
 );
 

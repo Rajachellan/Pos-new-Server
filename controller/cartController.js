@@ -234,16 +234,19 @@ async function addToCart(req, res) {
 
 async function getCart(req, res) {
   const { tableId } = req.params;
-  const orgId = req.user?.organizationId;
+  const orgId = req.organizationId || req.user?.organizationId;
 
   try {
+    const cartFilter = {
+      tableId,
+      isDeleted: { $ne: true },
+      status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
+      ...(orgId ? { organization: orgId } : {}),
+    };
+
     const [cart, tableMap] = await Promise.all([
       cartModel
-        .findOne({
-          tableId,
-          isDeleted: { $ne: true },
-          status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
-        })
+        .findOne(cartFilter)
         .sort({ createdAt: -1 })
         .lean(),
       getTableLookupMap(orgId),
@@ -1435,14 +1438,17 @@ async function cancelOrder(req, res) {
     const orderId = req.params.orderId || req.body.orderId;
     const { tableId, reason } = req.body;
     const trimmedReason = typeof reason === "string" ? reason.trim() : "";
+    const orgId = req.organizationId || req.user?.organizationId;
+    const orgScope = orgId ? { organization: orgId } : {};
 
     let cart = null;
     if (orderId) {
-      cart = await cartModel.findById(orderId);
+      cart = await cartModel.findOne({ _id: orderId, ...orgScope });
     } else if (tableId) {
       cart = await cartModel
         .findOne({
           tableId,
+          ...orgScope,
           status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
         })
         .sort({ createdAt: -1 });

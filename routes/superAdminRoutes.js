@@ -3,6 +3,7 @@ const router = express.Router();
 
 const authMiddleware = require('../middleware/authMiddleware');
 const { requireSuperAdmin } = require('../middleware/permissionMiddleware');
+const { sensitiveReadRateLimiter } = require('../middleware/securityMiddleware');
 
 const {
   getPlatformStats,
@@ -17,8 +18,8 @@ const {
   listAuditLogs,
 } = require('../controller/superAdminController');
 
-// All routes here strictly require authentication + SUPER_ADMIN systemRole
-router.use('/super-admin', authMiddleware, requireSuperAdmin);
+// All routes here strictly require authentication + SUPER_ADMIN systemRole + rate limiting
+router.use('/super-admin', authMiddleware, requireSuperAdmin, sensitiveReadRateLimiter);
 
 router.get('/super-admin/stats', getPlatformStats);
 router.get('/super-admin/organizations', listOrganizations);

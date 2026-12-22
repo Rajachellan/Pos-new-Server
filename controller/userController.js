@@ -212,9 +212,19 @@ async function userRegister(req, res) {
   }
 }
 
-// 2. User Login
+// 2. User Login (Strict string validation & anti-enumeration error messages)
 async function userLogin(req, res) {
   const { email, username, password } = req.body;
+  if (
+    (email !== undefined && typeof email !== 'string') ||
+    (username !== undefined && typeof username !== 'string') ||
+    typeof password !== 'string'
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid credential format',
+    });
+  }
   const loginIdentifier = (email || username || '').trim();
 
   try {
@@ -237,9 +247,9 @@ async function userLogin(req, res) {
       .populate('branch');
 
     if (!user) {
-      return res.status(400).json({
+      return res.status(401).json({
         success: false,
-        message: 'User not found',
+        message: 'Invalid credentials',
       });
     }
 
@@ -266,9 +276,9 @@ async function userLogin(req, res) {
     // Compare password
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
-      return res.status(400).json({
+      return res.status(401).json({
         success: false,
-        message: 'Incorrect password',
+        message: 'Invalid credentials',
       });
     }
 

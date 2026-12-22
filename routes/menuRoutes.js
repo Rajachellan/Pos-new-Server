@@ -60,6 +60,7 @@ router.post(
   '/add/category',
   authMiddleware,
   organizationMiddleware,
+  requirePermission('food_menu.create'),
   addCategoryFun
 );
 
@@ -67,6 +68,7 @@ router.put(
   '/category/:id',
   authMiddleware,
   organizationMiddleware,
+  requirePermission('food_menu.update'),
   updateCategoryFun
 );
 
@@ -74,6 +76,7 @@ router.delete(
   '/category/:id',
   authMiddleware,
   organizationMiddleware,
+  requirePermission('food_menu.delete'),
   deleteCategoryFun
 );
 
