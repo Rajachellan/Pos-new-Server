@@ -10,6 +10,7 @@ const {
 	getCart,
 	getKitchenOrders,
 	getOrderHistory,
+	getFinanceAnalytics,
 	takeOrder,
 	payOrder,
 	markBillPrinted,
@@ -37,6 +38,7 @@ router.get('/get/cart/:tableId', ...requireAuthTenant, getCart);
 router.get('/kitchen/orders', ...requireAuthTenant, getKitchenOrders);
 router.get('/orders/history', ...requireAuthTenant, sensitiveReadRateLimiter, getOrderHistory);
 router.get('/cart/orders/history', ...requireAuthTenant, sensitiveReadRateLimiter, getOrderHistory);
+router.get('/analytics/finance', ...requireAuthTenant, sensitiveReadRateLimiter, getFinanceAnalytics);
 router.post('/take/order', ...requireAuthTenant, takeOrder);
 router.post('/orders/:orderId/confirm-kot', ...requireAuthTenant, takeOrder);
 router.post('/pay/order', ...requireAuthTenant, payOrder);

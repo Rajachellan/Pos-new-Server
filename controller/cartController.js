@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const cartModel = require("../model/cartSchema");
 const menuModel = require("../model/foodMenuSchema");
 const tableModel = require("../model/tableModel");
@@ -6,6 +7,149 @@ const { emitToBranch } = require("../utils/socket");
 const { appCache } = require("../utils/cache");
 
 const CART_CACHE_TTL_MS = 30 * 1000;
+const APP_TZ_OFFSET_MINUTES = Number(process.env.APP_TIMEZONE_OFFSET_MINUTES || 330); // Default IST (UTC+05:30)
+const APP_TZ_OFFSET_MS = APP_TZ_OFFSET_MINUTES * 60 * 1000;
+const APP_TIMEZONE_NAME = process.env.APP_TIMEZONE_NAME || "Asia/Kolkata";
+const PAID_PAYMENT_METHODS = ["CASH", "CARD", "UPI", "CHEQUE"];
+
+function toObjectIdSafe(id) {
+  if (!id) return null;
+  if (id instanceof mongoose.Types.ObjectId) return id;
+  const str = String(id).trim();
+  return mongoose.Types.ObjectId.isValid(str) ? new mongoose.Types.ObjectId(str) : str;
+}
+
+// Consistent IST (Asia/Kolkata) calendar boundaries regardless of server UTC timezone
+function getIstDateRanges(referenceDate = new Date()) {
+  const istShifted = new Date(referenceDate.getTime() + APP_TZ_OFFSET_MS);
+  const y = istShifted.getUTCFullYear();
+  const m = istShifted.getUTCMonth();
+  const d = istShifted.getUTCDate();
+
+  return {
+    startOfToday: new Date(Date.UTC(y, m, d, 0, 0, 0, 0) - APP_TZ_OFFSET_MS),
+    endOfToday: new Date(Date.UTC(y, m, d, 23, 59, 59, 999) - APP_TZ_OFFSET_MS),
+    startOfYesterday: new Date(Date.UTC(y, m, d - 1, 0, 0, 0, 0) - APP_TZ_OFFSET_MS),
+    endOfYesterday: new Date(Date.UTC(y, m, d - 1, 23, 59, 59, 999) - APP_TZ_OFFSET_MS),
+    startOfWeek: new Date(Date.UTC(y, m, d - 6, 0, 0, 0, 0) - APP_TZ_OFFSET_MS),
+    startOfMonth: new Date(Date.UTC(y, m, 1, 0, 0, 0, 0) - APP_TZ_OFFSET_MS),
+    endOfMonth: new Date(Date.UTC(y, m + 1, 0, 23, 59, 59, 999) - APP_TZ_OFFSET_MS),
+  };
+}
+
+// Canonical check for whether an order represents a paid/settled sale (includes pre-paid Takeaway orders!)
+function isOrderPaidDoc(order) {
+  if (!order || order.status === "CANCELLED") return false;
+  if (order.status === "COMPLETED") return true;
+  if (order.paidAt) return true;
+  const pm = String(order.paymentMethod || "").trim().toUpperCase();
+  return PAID_PAYMENT_METHODS.includes(pm);
+}
+
+// MongoDB aggregation expression matching isOrderPaidDoc
+const IS_PAID_ORDER_EXPR = {
+  $and: [
+    { $ne: ["$status", "CANCELLED"] },
+    {
+      $or: [
+        { $eq: ["$status", "COMPLETED"] },
+        { $ne: [{ $ifNull: ["$paidAt", null] }, null] },
+        { $in: [{ $toUpper: { $ifNull: ["$paymentMethod", ""] } }, PAID_PAYMENT_METHODS] },
+      ],
+    },
+  ],
+};
+
+// MongoDB match filter for paid orders (safe to combine inside $and)
+const PAID_ORDER_MATCH_CLAUSE = {
+  status: { $ne: "CANCELLED" },
+  $or: [
+    { status: "COMPLETED" },
+    { paidAt: { $exists: true, $ne: null } },
+    { paymentMethod: { $in: PAID_PAYMENT_METHODS } },
+  ],
+};
+
+// Resolve all table ObjectIds belonging to a given branch from the RAM-cached tableMap
+function getBranchTableObjectIds(targetBranch, tableMap) {
+  if (!targetBranch || !tableMap) return [];
+  const targetStr = String(targetBranch);
+  const ids = [];
+  for (const [, t] of tableMap.entries()) {
+    const tBranch =
+      t?.branch ||
+      t?.areaName?.branchName?._id ||
+      t?.areaName?.branchName ||
+      null;
+    if (tBranch && String(tBranch) === targetStr) {
+      ids.push(toObjectIdSafe(t._id));
+    }
+  }
+  return ids;
+}
+
+// Build an ObjectId-safe MongoDB filter usable identically in both .find() and .aggregate()
+function buildOrderMatchFilter({ orgId, targetBranch, tableMap, status, startDate, endDate, includeEmptyDrafts = false }) {
+  const andClauses = [{ isDeleted: { $ne: true } }];
+
+  if (orgId) {
+    andClauses.push({ organization: toObjectIdSafe(orgId) });
+  }
+
+  if (targetBranch) {
+    const branchObjId = toObjectIdSafe(targetBranch);
+    const branchTableIds = getBranchTableObjectIds(targetBranch, tableMap);
+    if (branchTableIds.length > 0) {
+      // Include legacy orders whose branchId was null but whose tableId belongs to this branch
+      andClauses.push({
+        $or: [
+          { branchId: branchObjId },
+          { branchId: { $in: [null, undefined] }, tableId: { $in: branchTableIds } },
+        ],
+      });
+    } else {
+      andClauses.push({ branchId: branchObjId });
+    }
+  }
+
+  if (!includeEmptyDrafts) {
+    andClauses.push({
+      $or: [
+        { "items.0": { $exists: true } },
+        { status: "CANCELLED" },
+      ],
+    });
+  }
+
+  if (status && status !== "ALL") {
+    if (status === "ACTIVE") {
+      andClauses.push({
+        status: { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] },
+      });
+    } else if (status === "COMPLETED") {
+      andClauses.push(PAID_ORDER_MATCH_CLAUSE);
+    } else {
+      andClauses.push({ status });
+    }
+  }
+
+  if (startDate || endDate) {
+    const createdAtRange = {};
+    if (startDate) {
+      const s = startDate instanceof Date ? startDate : new Date(startDate);
+      if (!isNaN(s.getTime())) createdAtRange.$gte = s;
+    }
+    if (endDate) {
+      const e = endDate instanceof Date ? endDate : new Date(endDate);
+      if (!isNaN(e.getTime())) createdAtRange.$lte = e;
+    }
+    if (Object.keys(createdAtRange).length > 0) {
+      andClauses.push({ createdAt: createdAtRange });
+    }
+  }
+
+  return andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
+}
 
 function getCartCacheKey(orgId, tableId) {
   return `cart:${orgId ? String(orgId) : "ALL"}:${String(tableId)}`;
@@ -47,6 +191,8 @@ function invalidateOrderRelatedCaches(orgId, tableId = null) {
   appCache.invalidatePrefix("history:ALL");
   appCache.invalidatePrefix(orgId ? `rev:${String(orgId)}` : "rev:");
   appCache.invalidatePrefix("rev:ALL");
+  appCache.invalidatePrefix(orgId ? `finance:${String(orgId)}` : "finance:");
+  appCache.invalidatePrefix("finance:ALL");
   appCache.invalidatePrefix(orgId ? `takeaway:${String(orgId)}` : "takeaway:");
   appCache.invalidatePrefix("takeaway:ALL");
 }
@@ -1104,7 +1250,9 @@ async function updateKitchenOrderStatus(req, res) {
     const now = new Date();
     if (status === "PREPARING") {
       order.kitchenStatus = "PREPARING";
-      order.status = "PREPARING";
+      if (order.status !== "COMPLETED") {
+        order.status = "PREPARING";
+      }
       if (!order.startedAt) order.startedAt = now;
       order.items.forEach((item) => {
         if (item.kitchenStatus === "NEW" || !item.kitchenStatus) {
@@ -1113,7 +1261,9 @@ async function updateKitchenOrderStatus(req, res) {
       });
     } else if (status === "READY") {
       order.kitchenStatus = "READY";
-      order.status = "READY";
+      if (order.status !== "COMPLETED") {
+        order.status = "READY";
+      }
       if (!order.readyAt) order.readyAt = now;
       order.items.forEach((item) => {
         item.kitchenStatus = "READY";
@@ -1121,6 +1271,10 @@ async function updateKitchenOrderStatus(req, res) {
     } else if (status === "SERVED") {
       order.kitchenStatus = "SERVED";
       order.servedAt = now;
+      // If order was already paid upfront (e.g., pre-paid Takeaway), mark it COMPLETED on handover
+      if (isOrderPaidDoc(order)) {
+        order.status = "COMPLETED";
+      }
       order.items.forEach((item) => {
         item.kitchenStatus = "SERVED";
       });
@@ -1183,7 +1337,7 @@ async function getOrderHistory(req, res) {
     }
 
     const canViewFinances = isSuperAdmin || isOwnerOrAdmin;
-    // Cap maximum bulk pull at 500 records per request to prevent mass data scraping
+    // Cap maximum bulk row payload at 500 records per request (KPI summary always aggregates 100% of matching orders!)
     const maxDocs = Math.min(Math.max(parseInt(limit, 10) || 200, 1), 500);
 
     // Check high-speed server memory cache first (< 2ms!)
@@ -1195,71 +1349,93 @@ async function getOrderHistory(req, res) {
       return res.status(200).json(cachedResponse);
     }
 
-    // Index-friendly MongoDB filter (no top-level $or that kills index scans!)
-    const filter = { isDeleted: { $ne: true } };
-    if (orgId) {
-      filter.organization = orgId;
-    }
-    if (targetBranch) {
-      filter.branchId = targetBranch;
-    }
+    // Fetch RAM-cached table map first so branch filter also includes legacy orders whose branch lives on tableId
+    const tableMap = await getTableLookupMap(orgId);
 
-    if (status && status !== "ALL") {
-      if (status === "ACTIVE") {
-        filter.status = { $in: ["PENDING", "ORDERED", "PREPARING", "READY"] };
-      } else {
-        filter.status = status;
-      }
-    }
+    const filter = buildOrderMatchFilter({
+      orgId,
+      targetBranch,
+      tableMap,
+      status,
+      startDate,
+      endDate,
+      includeEmptyDrafts: false,
+    });
 
-    if (startDate || endDate) {
-      filter.createdAt = {};
-      if (startDate) {
-        filter.createdAt.$gte = new Date(startDate);
-      }
-      if (endDate) {
-        filter.createdAt.$lte = new Date(endDate);
-      }
-    }
-
-    const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-    const startOfYesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
-    const endOfYesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 59, 59, 999);
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+    // Exact IST (Asia/Kolkata) calendar boundaries regardless of server UTC timezone
+    const {
+      startOfToday,
+      endOfToday,
+      startOfYesterday,
+      endOfYesterday,
+      startOfMonth,
+      endOfMonth,
+    } = getIstDateRanges();
     const minDate = startOfYesterday < startOfMonth ? startOfYesterday : startOfMonth;
 
-    // Cached revenue glance (Today / Yesterday / This Month)
+    // Cached IST revenue glance (Today / Yesterday / This Month)
     const revCacheKey = `rev:${orgId ? String(orgId) : "ALL"}:${targetBranch ? String(targetBranch) : "ALL"}`;
     const cachedRev = canViewFinances ? appCache.get(revCacheKey) : null;
 
-    const mongoose = require("mongoose");
-    const baseOrgFilter = { isDeleted: { $ne: true }, status: "COMPLETED", createdAt: { $gte: minDate, $lte: endOfMonth } };
-    if (orgId) {
-      baseOrgFilter.organization = mongoose.Types.ObjectId.isValid(orgId)
-        ? new mongoose.Types.ObjectId(orgId)
-        : orgId;
-    }
-    if (targetBranch) {
-      baseOrgFilter.branchId = mongoose.Types.ObjectId.isValid(targetBranch)
-        ? new mongoose.Types.ObjectId(targetBranch)
-        : targetBranch;
-    }
+    const revMatchFilter = buildOrderMatchFilter({
+      orgId,
+      targetBranch,
+      tableMap,
+      status: "COMPLETED", // Uses PAID_ORDER_MATCH_CLAUSE (includes Completed + pre-paid Takeaway!)
+      startDate: minDate,
+      endDate: endOfMonth,
+      includeEmptyDrafts: false,
+    });
 
-    // Run indexed orders query + cached table map + (optional) revenue aggregation in parallel!
-    const [rawOrders, tableMap, revAgg] = await Promise.all([
+    // Run paginated rows + FULL exact summary aggregation + (optional) IST revenue glance in parallel!
+    const [rawOrders, fullSummaryAgg, revAgg] = await Promise.all([
       cartModel
         .find(filter)
-        .select("_id orderNumber orderType tableId items.name items.price items.quantity items._id subtotal gstAmount totalAmount paymentMethod status notes billPrinted createdAt updatedAt")
+        .select("_id orderNumber orderType tableId items.name items.price items.quantity items._id subtotal gstAmount totalAmount paymentMethod paidAt status kitchenStatus notes billPrinted createdAt updatedAt")
         .sort({ createdAt: -1 })
         .limit(maxDocs)
         .lean(),
-      getTableLookupMap(orgId),
+      cartModel.aggregate([
+        { $match: filter },
+        {
+          $group: {
+            _id: null,
+            totalOrders: { $sum: 1 },
+            totalRevenue: {
+              $sum: {
+                $cond: [IS_PAID_ORDER_EXPR, { $ifNull: ["$totalAmount", 0] }, 0],
+              },
+            },
+            completedCount: {
+              $sum: {
+                $cond: [IS_PAID_ORDER_EXPR, 1, 0],
+              },
+            },
+            cancelledCount: {
+              $sum: {
+                $cond: [{ $eq: ["$status", "CANCELLED"] }, 1, 0],
+              },
+            },
+            activeCount: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $not: [IS_PAID_ORDER_EXPR] },
+                      { $in: ["$status", ["PENDING", "ORDERED", "PREPARING", "READY"]] },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ]),
       canViewFinances && !cachedRev
         ? cartModel.aggregate([
-            { $match: baseOrgFilter },
+            { $match: revMatchFilter },
             {
               $group: {
                 _id: null,
@@ -1296,45 +1472,31 @@ async function getOrderHistory(req, res) {
         : Promise.resolve(null),
     ]);
 
-    // Filter out empty draft orders & attach table info in-memory in O(N) (zero extra DB queries!)
-    const orders = [];
-    let totalRevenueSum = 0;
-    let activeCount = 0;
-    let cancelledCount = 0;
-
-    for (const o of rawOrders) {
-      const hasItems = Array.isArray(o.items) && o.items.length > 0;
-      const isActive = o.status === "PENDING" || o.status === "ORDERED" || o.status === "PREPARING" || o.status === "READY";
-      if (!hasItems && o.status !== "CANCELLED" && !isActive) continue;
-
+    // Attach table info in-memory in O(N) (zero extra DB queries!)
+    const orders = rawOrders.map((o) => {
       if (o.tableId) {
         const mapped = tableMap.get(String(o.tableId));
         if (mapped) {
-          o.tableId = mapped;
+          return { ...o, tableId: mapped };
         }
       }
+      return o;
+    });
 
-      orders.push(o);
-
-      if (o.status === "COMPLETED") {
-        totalRevenueSum += Number(o.totalAmount) || 0;
-      } else if (o.status === "CANCELLED") {
-        cancelledCount++;
-      } else if (isActive) {
-        activeCount++;
-      }
-    }
-
-    const totalOrders = orders.length;
-    const totalRevenue = canViewFinances ? totalRevenueSum : null;
+    const summaryRow = Array.isArray(fullSummaryAgg) && fullSummaryAgg[0] ? fullSummaryAgg[0] : {};
+    const totalOrders = Number(summaryRow.totalOrders) || 0;
+    const completedCount = Number(summaryRow.completedCount) || 0;
+    const activeCount = Number(summaryRow.activeCount) || 0;
+    const cancelledCount = Number(summaryRow.cancelledCount) || 0;
+    const totalRevenue = canViewFinances ? Math.round((Number(summaryRow.totalRevenue) || 0) * 100) / 100 : null;
 
     let revSummary = cachedRev;
     if (canViewFinances && !revSummary) {
       const revRow = Array.isArray(revAgg) && revAgg[0] ? revAgg[0] : {};
       revSummary = {
-        todayRevenue: Number(revRow.todayRevenue) || 0,
-        yesterdayRevenue: Number(revRow.yesterdayRevenue) || 0,
-        thisMonthRevenue: Number(revRow.thisMonthRevenue) || 0,
+        todayRevenue: Math.round((Number(revRow.todayRevenue) || 0) * 100) / 100,
+        yesterdayRevenue: Math.round((Number(revRow.yesterdayRevenue) || 0) * 100) / 100,
+        thisMonthRevenue: Math.round((Number(revRow.thisMonthRevenue) || 0) * 100) / 100,
       };
       appCache.set(revCacheKey, revSummary, 60 * 1000);
     }
@@ -1348,6 +1510,7 @@ async function getOrderHistory(req, res) {
       data: orders,
       summary: {
         totalOrders,
+        completedCount,
         totalRevenue,
         canViewFinances,
         activeCount,
@@ -1355,12 +1518,343 @@ async function getOrderHistory(req, res) {
         todayRevenue,
         yesterdayRevenue,
         thisMonthRevenue,
+        returnedOrders: orders.length,
+        isTruncated: totalOrders > orders.length,
+        timezone: APP_TIMEZONE_NAME,
       },
     };
 
     appCache.set(cacheKey, payload, 45 * 1000); // 45s cache (invalidated immediately on any order mutation)
     res.setHeader("X-Cache", "MISS");
     res.setHeader("Cache-Control", "private, max-age=15, stale-while-revalidate=60");
+    return res.status(200).json(payload);
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+}
+
+// Dedicated Finance & Sales Analytics endpoint — 100% server-aggregated across ALL matching orders (never truncated by row limit!)
+async function getFinanceAnalytics(req, res) {
+  try {
+    const isSuperAdmin = req.user?.systemRole === "SUPER_ADMIN";
+    const isOwnerOrAdmin =
+      req.user?.organizationRole === "OWNER" ||
+      req.user?.organizationRole === "ADMIN" ||
+      req.user?.role === "Admin";
+
+    if (!isSuperAdmin && !isOwnerOrAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Finance analytics are restricted to Administrators and Owners.",
+      });
+    }
+
+    const orgId = req.user?.organizationId || null;
+    let targetBranch = req.query.branchId;
+    if (!targetBranch || targetBranch === "ALL" || targetBranch === "all") targetBranch = null;
+
+    const rawDateFilter = String(req.query.dateFilter || "MONTH").toUpperCase();
+    const allowedFilters = ["TODAY", "YESTERDAY", "WEEK", "MONTH", "ALL"];
+    const dateFilter = allowedFilters.includes(rawDateFilter) ? rawDateFilter : "MONTH";
+    const ledgerLimit = Math.min(Math.max(parseInt(req.query.limit, 10) || 500, 1), 500);
+
+    const { startDate: qsStart, endDate: qsEnd } = req.query;
+
+    const cacheKey = `finance:${orgId ? String(orgId) : "ALL"}:${targetBranch ? String(targetBranch) : "ALL"}:${dateFilter}:${qsStart || ""}:${qsEnd || ""}:${ledgerLimit}`;
+    const cached = appCache.get(cacheKey);
+    if (cached) {
+      res.setHeader("X-Cache", "HIT");
+      res.setHeader("Cache-Control", "private, max-age=15, stale-while-revalidate=45");
+      return res.status(200).json(cached);
+    }
+
+    // Resolve IST date window unless explicit startDate/endDate query params were passed
+    const ranges = getIstDateRanges();
+    let startDate = qsStart || null;
+    let endDate = qsEnd || null;
+
+    if (!startDate && !endDate) {
+      if (dateFilter === "TODAY") {
+        startDate = ranges.startOfToday;
+        endDate = ranges.endOfToday;
+      } else if (dateFilter === "YESTERDAY") {
+        startDate = ranges.startOfYesterday;
+        endDate = ranges.endOfYesterday;
+      } else if (dateFilter === "WEEK") {
+        startDate = ranges.startOfWeek;
+        endDate = ranges.endOfToday;
+      } else if (dateFilter === "MONTH") {
+        startDate = ranges.startOfMonth;
+        endDate = ranges.endOfMonth;
+      }
+    }
+
+    const tableMap = await getTableLookupMap(orgId);
+    const matchFilter = buildOrderMatchFilter({
+      orgId,
+      targetBranch,
+      tableMap,
+      status: "ALL",
+      startDate,
+      endDate,
+      includeEmptyDrafts: false,
+    });
+
+    const upperOrderType = { $toUpper: { $ifNull: ["$orderType", "DINE-IN"] } };
+    const upperPayment = { $toUpper: { $ifNull: ["$paymentMethod", "CASH"] } };
+    const isTakeawayExpr = { $gte: [{ $indexOfCP: [upperOrderType, "TAKEAWAY"] }, 0] };
+    const isDeliveryExpr = { $gte: [{ $indexOfCP: [upperOrderType, "DELIVERY"] }, 0] };
+    const isCardExpr = { $gte: [{ $indexOfCP: [upperPayment, "CARD"] }, 0] };
+    const isUpiExpr = {
+      $or: [
+        { $gte: [{ $indexOfCP: [upperPayment, "UPI"] }, 0] },
+        { $gte: [{ $indexOfCP: [upperPayment, "ONLINE"] }, 0] },
+        { $gte: [{ $indexOfCP: [upperPayment, "SCAN"] }, 0] },
+        { $gte: [{ $indexOfCP: [upperPayment, "QR"] }, 0] },
+      ],
+    };
+    const safeTotalExpr = { $ifNull: ["$totalAmount", 0] };
+    const safeGstExpr = { $ifNull: ["$gstAmount", 0] };
+    const safeNetExpr = {
+      $cond: [
+        { $gt: [{ $ifNull: ["$subtotal", 0] }, 0] },
+        "$subtotal",
+        { $max: [0, { $subtract: [safeTotalExpr, safeGstExpr] }] },
+      ],
+    };
+
+    const [facetResult, rawLedgerOrders] = await Promise.all([
+      cartModel.aggregate([
+        { $match: matchFilter },
+        {
+          $facet: {
+            overview: [
+              {
+                $group: {
+                  _id: null,
+                  totalOrders: { $sum: 1 },
+                  completedCount: { $sum: { $cond: [IS_PAID_ORDER_EXPR, 1, 0] } },
+                  cancelledCount: { $sum: { $cond: [{ $eq: ["$status", "CANCELLED"] }, 1, 0] } },
+                  activeCount: {
+                    $sum: {
+                      $cond: [
+                        {
+                          $and: [
+                            { $not: [IS_PAID_ORDER_EXPR] },
+                            { $in: ["$status", ["PENDING", "ORDERED", "PREPARING", "READY"]] },
+                          ],
+                        },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  grossRevenue: { $sum: { $cond: [IS_PAID_ORDER_EXPR, safeTotalExpr, 0] } },
+                  totalGst: { $sum: { $cond: [IS_PAID_ORDER_EXPR, safeGstExpr, 0] } },
+                  netRevenue: { $sum: { $cond: [IS_PAID_ORDER_EXPR, safeNetExpr, 0] } },
+
+                  takeawaySales: {
+                    $sum: { $cond: [{ $and: [IS_PAID_ORDER_EXPR, isTakeawayExpr] }, safeTotalExpr, 0] },
+                  },
+                  takeawayOrders: {
+                    $sum: { $cond: [{ $and: [IS_PAID_ORDER_EXPR, isTakeawayExpr] }, 1, 0] },
+                  },
+                  deliverySales: {
+                    $sum: {
+                      $cond: [
+                        { $and: [IS_PAID_ORDER_EXPR, { $not: [isTakeawayExpr] }, isDeliveryExpr] },
+                        safeTotalExpr,
+                        0,
+                      ],
+                    },
+                  },
+                  deliveryOrders: {
+                    $sum: {
+                      $cond: [
+                        { $and: [IS_PAID_ORDER_EXPR, { $not: [isTakeawayExpr] }, isDeliveryExpr] },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  dineInSales: {
+                    $sum: {
+                      $cond: [
+                        { $and: [IS_PAID_ORDER_EXPR, { $not: [isTakeawayExpr] }, { $not: [isDeliveryExpr] }] },
+                        safeTotalExpr,
+                        0,
+                      ],
+                    },
+                  },
+                  dineInOrders: {
+                    $sum: {
+                      $cond: [
+                        { $and: [IS_PAID_ORDER_EXPR, { $not: [isTakeawayExpr] }, { $not: [isDeliveryExpr] }] },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+
+                  cardSales: {
+                    $sum: { $cond: [{ $and: [IS_PAID_ORDER_EXPR, isCardExpr] }, safeTotalExpr, 0] },
+                  },
+                  upiSales: {
+                    $sum: {
+                      $cond: [
+                        { $and: [IS_PAID_ORDER_EXPR, { $not: [isCardExpr] }, isUpiExpr] },
+                        safeTotalExpr,
+                        0,
+                      ],
+                    },
+                  },
+                  cashSales: {
+                    $sum: {
+                      $cond: [
+                        { $and: [IS_PAID_ORDER_EXPR, { $not: [isCardExpr] }, { $not: [isUpiExpr] }] },
+                        safeTotalExpr,
+                        0,
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+            topItems: [
+              { $match: PAID_ORDER_MATCH_CLAUSE },
+              { $unwind: "$items" },
+              {
+                $group: {
+                  _id: { $trim: { input: { $ifNull: ["$items.name", "Unnamed"] } } },
+                  quantity: { $sum: { $ifNull: ["$items.quantity", 1] } },
+                  revenue: {
+                    $sum: {
+                      $multiply: [
+                        { $ifNull: ["$items.price", 0] },
+                        { $ifNull: ["$items.quantity", 1] },
+                      ],
+                    },
+                  },
+                },
+              },
+              { $sort: { revenue: -1 } },
+              { $limit: 10 },
+              {
+                $project: {
+                  _id: 0,
+                  name: "$_id",
+                  quantity: 1,
+                  revenue: { $round: ["$revenue", 2] },
+                },
+              },
+            ],
+            dailyTrend: [
+              { $match: PAID_ORDER_MATCH_CLAUSE },
+              {
+                $group: {
+                  _id: {
+                    $dateToString: {
+                      format: "%Y-%m-%d",
+                      date: "$createdAt",
+                      timezone: APP_TIMEZONE_NAME,
+                    },
+                  },
+                  amount: { $sum: safeTotalExpr },
+                  orders: { $sum: 1 },
+                },
+              },
+              { $sort: { _id: 1 } },
+            ],
+          },
+        },
+      ]),
+      cartModel
+        .find(matchFilter)
+        .select("_id orderNumber orderType tableId roomNumber items.name items.price items.quantity items._id subtotal gstAmount totalAmount paymentMethod paidAt status kitchenStatus notes billPrinted createdAt updatedAt branchId")
+        .sort({ createdAt: -1 })
+        .limit(ledgerLimit)
+        .lean(),
+    ]);
+
+    const facet = Array.isArray(facetResult) && facetResult[0] ? facetResult[0] : {};
+    const ov = Array.isArray(facet.overview) && facet.overview[0] ? facet.overview[0] : {};
+
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const grossRevenue = round2(ov.grossRevenue);
+    const totalGst = round2(ov.totalGst);
+    const netRevenue = round2(ov.netRevenue);
+    const completedCount = Number(ov.completedCount) || 0;
+    const activeCount = Number(ov.activeCount) || 0;
+    const cancelledCount = Number(ov.cancelledCount) || 0;
+    const totalOrders = Number(ov.totalOrders) || 0;
+    const aov = completedCount > 0 ? Math.round(grossRevenue / completedCount) : 0;
+
+    const dailyTrend = (facet.dailyTrend || []).map((row) => {
+      const [yr, mo, dy] = String(row._id || "").split("-").map(Number);
+      const labelDate = yr && mo && dy ? new Date(Date.UTC(yr, mo - 1, dy)) : null;
+      const dayLabel = labelDate
+        ? labelDate.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })
+        : row._id;
+      return {
+        dateKey: row._id,
+        day: dayLabel,
+        amount: round2(row.amount),
+        orders: Number(row.orders) || 0,
+      };
+    });
+
+    const orders = rawLedgerOrders.map((o) => {
+      if (o.tableId) {
+        const mapped = tableMap.get(String(o.tableId));
+        if (mapped) {
+          return { ...o, tableId: mapped };
+        }
+      }
+      return o;
+    });
+
+    const payload = {
+      success: true,
+      metrics: {
+        grossRevenue,
+        netRevenue,
+        totalGst,
+        aov,
+        completedCount,
+        activeCount,
+        cancelledCount,
+        totalOrders,
+        dineInSales: round2(ov.dineInSales),
+        dineInOrders: Number(ov.dineInOrders) || 0,
+        takeawaySales: round2(ov.takeawaySales),
+        takeawayOrders: Number(ov.takeawayOrders) || 0,
+        deliverySales: round2(ov.deliverySales),
+        deliveryOrders: Number(ov.deliveryOrders) || 0,
+        cashSales: round2(ov.cashSales),
+        cardSales: round2(ov.cardSales),
+        upiSales: round2(ov.upiSales),
+        topItems: (facet.topItems || []).slice(0, 5),
+        allTopItems: facet.topItems || [],
+        dailyTrend,
+      },
+      meta: {
+        dateFilter,
+        startDate: startDate ? new Date(startDate).toISOString() : null,
+        endDate: endDate ? new Date(endDate).toISOString() : null,
+        totalMatchingOrders: totalOrders,
+        returnedOrders: orders.length,
+        ledgerTruncated: totalOrders > orders.length,
+        timezone: APP_TIMEZONE_NAME,
+      },
+      data: orders,
+    };
+
+    appCache.set(cacheKey, payload, 30 * 1000);
+    res.setHeader("X-Cache", "MISS");
+    res.setHeader("Cache-Control", "private, max-age=15, stale-while-revalidate=45");
     return res.status(200).json(payload);
   } catch (error) {
     return res.status(500).json({
@@ -1384,9 +1878,7 @@ async function getPosStats(req, res) {
       return res.status(200).json({ success: true, data: cached });
     }
 
-    const now = new Date();
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const { startOfToday: startOfDay, startOfMonth } = getIstDateRanges();
 
     // Only scan this month's orders + any currently active orders (never full historical table!)
     let query = {
@@ -1401,7 +1893,7 @@ async function getPosStats(req, res) {
 
     const orders = await cartModel
       .find(query)
-      .select("status totalAmount orderType createdAt updatedAt")
+      .select("status paidAt paymentMethod totalAmount orderType createdAt updatedAt")
       .lean();
 
     let totalSalesMonth = 0;
@@ -1418,20 +1910,21 @@ async function getPosStats(req, res) {
       const isToday = orderDate >= startOfDay;
       const amount = Number(o.totalAmount) || 0;
       const type = (o.orderType || "DINE-IN").toUpperCase();
-      const isActive = o.status === "PENDING" || o.status === "ORDERED" || o.status === "PREPARING" || o.status === "READY";
+      const isPaid = isOrderPaidDoc(o);
+      const isActive = !isPaid && (o.status === "PENDING" || o.status === "ORDERED" || o.status === "PREPARING" || o.status === "READY");
 
-      if (o.status === "COMPLETED" && isThisMonth) {
+      if (isPaid && isThisMonth) {
         totalSalesMonth += amount;
       }
 
       if (isToday) {
         if (type.includes("DINE")) {
-          if (o.status === "COMPLETED") dineInSales += amount;
+          if (isPaid) dineInSales += amount;
         } else if (type.includes("TAKEAWAY")) {
-          if (o.status === "COMPLETED") takeawaySales += amount;
+          if (isPaid) takeawaySales += amount;
           takeawayCountToday++;
         } else if (type.includes("DELIVERY")) {
-          if (o.status === "COMPLETED") deliverySales += amount;
+          if (isPaid) deliverySales += amount;
         }
       }
 
@@ -1442,10 +1935,10 @@ async function getPosStats(req, res) {
     }
 
     const payload = {
-      totalSalesMonth: canViewFinances ? totalSalesMonth : null,
-      dineInSales: canViewFinances ? dineInSales : null,
-      takeawaySales: canViewFinances ? takeawaySales : null,
-      deliverySales: canViewFinances ? deliverySales : null,
+      totalSalesMonth: canViewFinances ? Math.round(totalSalesMonth * 100) / 100 : null,
+      dineInSales: canViewFinances ? Math.round(dineInSales * 100) / 100 : null,
+      takeawaySales: canViewFinances ? Math.round(takeawaySales * 100) / 100 : null,
+      deliverySales: canViewFinances ? Math.round(deliverySales * 100) / 100 : null,
       dineInActiveCount,
       takeawayCountToday,
       deliveryActiveCount,
@@ -1696,9 +2189,8 @@ async function createTakeawayOrder(req, res) {
       }
     }
 
-    // Calculate sequential token number for today
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
+    // Calculate sequential token number for today (IST)
+    const { startOfToday } = getIstDateRanges();
 
     const todayCount = await cartModel.countDocuments({
       ...(orgId ? { organization: orgId } : {}),
@@ -2045,6 +2537,7 @@ module.exports = {
   getCart,
   getKitchenOrders,
   getOrderHistory,
+  getFinanceAnalytics,
   getPosStats,
   removeFromCart,
   updateItemQuantity,
